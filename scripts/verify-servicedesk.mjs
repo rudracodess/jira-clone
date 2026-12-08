@@ -301,11 +301,11 @@ async function runTests() {
     created_at: forgedTime,
     updated_at: forgedTime,
   }).select('id,created_at,updated_at').single();
+  if (generatedTicket.data?.id) createdTicketIds.push(generatedTicket.data.id);
   assert.equal(generatedTicket.error, null, generatedTicket.error?.message);
   assert.notEqual(generatedTicket.data.id, forgedTicketId);
   assert.ok(Date.parse(generatedTicket.data.created_at) > Date.parse(forgedTime));
   assert.equal(generatedTicket.data.updated_at, generatedTicket.data.created_at);
-  createdTicketIds.push(generatedTicket.data.id);
 
   // Authenticated clients cannot directly insert even plausible system events.
   const forgedActivity = await initialEmployeeClient.from('ticket_activity').insert({

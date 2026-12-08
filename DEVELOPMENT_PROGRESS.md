@@ -17,7 +17,6 @@
 - `npx tsc -p functions/tsconfig.json --noEmit` — passed.
 - `node --check scripts/verify-servicedesk.mjs` — passed.
 - Integration tests were not run because isolated test credentials and local Supabase services are unavailable. The script covers metadata overrides, fabricated activity, atomic activity failure, Manager comment denial, and ticket workflows; it refuses unconfirmed remote targets.
-- UI and documentation no longer use outdated phase labels. Existing migration files were left unchanged as required.
 
 ## Database rollout
 

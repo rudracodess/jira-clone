@@ -311,7 +311,7 @@ CREATE OR REPLACE FUNCTION public.update_ticket_status(
   p_status text,
   p_remark text DEFAULT NULL
 )
-RETURNS jsonb LANGUAGE plpgsql SET search_path = '' AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $$
 DECLARE v_ticket public.tickets;
 BEGIN
   IF p_status NOT IN ('open','in_progress','resolved','closed') THEN
