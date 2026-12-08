@@ -3,8 +3,6 @@ import { format } from 'date-fns';
 import {
   Check,
   Copy,
-  Eye,
-  EyeOff,
   KeyRound,
   Pencil,
   Plus,
@@ -21,7 +19,6 @@ import toast from 'react-hot-toast';
 import { Badge } from '@/components/ui/Badge';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { PasswordInput } from '@/components/ui/PasswordInput';
 import { ROLE_LABELS } from '@/config/navigation';
 import { apiRequest } from '@/lib/api';
 import { invalidateAdminSummary } from '@/lib/adminSummary';
@@ -58,7 +55,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
 
   // One-time temporary password display (shown only right after create/reset)
   const [oneTimeSecret, setOneTimeSecret] = useState<OneTimeSecretBanner | null>(null);
-  const [showOneTimePassword, setShowOneTimePassword] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
 
   // Create modal state
@@ -68,7 +64,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
     fullName: '',
     email: '',
     role: 'employee' as UserRole,
-    temporaryPassword: '',
   });
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -86,8 +81,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
 
   // Reset password modal state
   const [resetTarget, setResetTarget] = useState<UserProfile | null>(null);
-  const [resetPasswordInput, setResetPasswordInput] = useState('');
-  const [adminCurrentPassword, setAdminCurrentPassword] = useState('');
   const [resetSubmitting, setResetSubmitting] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
 
@@ -154,7 +147,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
             fullName: createForm.fullName.trim(),
             email: createForm.email.trim().toLowerCase(),
             role: createForm.role,
-            temporaryPassword: createForm.temporaryPassword || undefined,
           },
         }
       );
@@ -167,14 +159,12 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
         temporaryPassword: res.temporaryPassword,
         action: 'created',
       });
-      setShowOneTimePassword(false);
       setCreateOpen(false);
       setCreateForm({
         username: '',
         fullName: '',
         email: '',
         role: 'employee',
-        temporaryPassword: '',
       });
       toast.success(`User @${res.user.username} created`);
     } catch (err) {
@@ -236,10 +226,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
         {
           method: 'POST',
           token: accessToken,
-          body: {
-            temporaryPassword: resetPasswordInput || undefined,
-            currentPassword: adminCurrentPassword,
-          },
+          body: {},
         }
       );
       setUsers((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
@@ -249,10 +236,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
         temporaryPassword: res.temporaryPassword,
         action: 'reset',
       });
-      setShowOneTimePassword(false);
       setResetTarget(null);
-      setResetPasswordInput('');
-      setAdminCurrentPassword('');
       toast.success(`Password reset for @${res.user.username}`);
     } catch (err) {
       setResetError(err instanceof Error ? err.message : 'Failed to reset password');
@@ -309,27 +293,8 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <code className="rounded-lg border border-emerald-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-slate-900">
-                  {showOneTimePassword
-                    ? oneTimeSecret.temporaryPassword
-                    : '••••••••••••••••'}
+                  {oneTimeSecret.temporaryPassword}
                 </code>
-                <button
-                  type="button"
-                  onClick={() => setShowOneTimePassword((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-medium text-emerald-900 hover:bg-emerald-100"
-                >
-                  {showOneTimePassword ? (
-                    <>
-                      <EyeOff className="h-3.5 w-3.5" />
-                      <span>Hide</span>
-                    </>
-                  ) : (
-                    <>
-                      <Eye className="h-3.5 w-3.5" />
-                      <span>Show</span>
-                    </>
-                  )}
-                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopySecret()}
@@ -510,8 +475,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                               type="button"
                               onClick={() => {
                                 setResetTarget(u);
-                                setResetPasswordInput('');
-                                setAdminCurrentPassword('');
                                 setResetError(null);
                               }}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-50"
@@ -581,10 +544,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 </div>
               )}
               <div>
-                <label htmlFor="admin-current-pw" className="block text-xs font-semibold text-slate-700">Confirm your administrator password</label>
-                <div className="mt-1"><PasswordInput id="admin-current-pw" value={adminCurrentPassword} onChange={(e) => setAdminCurrentPassword(e.target.value)} required autoComplete="current-password" className="py-2" /></div>
-              </div>
-              <div>
                 <label className="block text-xs font-semibold text-slate-700">
                   Username
                 </label>
@@ -648,25 +607,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                   ))}
                 </select>
               </div>
-              <div>
-                <label
-                  htmlFor="create-temp-pw"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Temporary Password (leave blank to auto-generate)
-                </label>
-                <div className="mt-1">
-                  <PasswordInput
-                    id="create-temp-pw"
-                    value={createForm.temporaryPassword}
-                    onChange={(e) =>
-                      setCreateForm((f) => ({ ...f, temporaryPassword: e.target.value }))
-                    }
-                    placeholder="Min 8 chars or leave blank"
-                    className="py-2"
-                  />
-                </div>
-              </div>
+              <p className="text-xs text-slate-500">A secure temporary password will be generated and shown once after the account is created.</p>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -803,7 +744,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
               </div>
               <button
                 type="button"
-                onClick={() => { setResetTarget(null); setAdminCurrentPassword(''); }}
+                onClick={() => setResetTarget(null)}
                 className="rounded p-1 text-slate-400 hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
@@ -819,41 +760,20 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 </div>
               )}
               <p className="text-xs leading-relaxed text-slate-600">
-                Assign a new temporary password for <strong>{resetTarget.full_name}</strong>.
-                It will be hashed immediately in Supabase Auth and displayed once for you to share.
+                Assign a system-generated temporary password to <strong>{resetTarget.full_name}</strong>.
+                It will be shown once and the user must change it before continuing.
               </p>
-              <div>
-                <label htmlFor="admin-current-pw" className="block text-xs font-semibold text-slate-700">Confirm your administrator password</label>
-                <div className="mt-1"><PasswordInput id="admin-current-pw" value={adminCurrentPassword} onChange={(e) => setAdminCurrentPassword(e.target.value)} required autoComplete="current-password" className="py-2" /></div>
-              </div>
-              <div>
-                <label
-                  htmlFor="reset-temp-pw"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  New Temporary Password (leave blank to auto-generate)
-                </label>
-                <div className="mt-1">
-                  <PasswordInput
-                    id="reset-temp-pw"
-                    value={resetPasswordInput}
-                    onChange={(e) => setResetPasswordInput(e.target.value)}
-                    placeholder="Min 8 chars or leave blank"
-                    className="py-2"
-                  />
-                </div>
-              </div>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => { setResetTarget(null); setAdminCurrentPassword(''); }}
+                  onClick={() => setResetTarget(null)}
                   className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={resetSubmitting || !adminCurrentPassword}
+                  disabled={resetSubmitting}
                   className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
                 >
                   {resetSubmitting ? 'Resetting...' : 'Reset Password'}

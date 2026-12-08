@@ -1,32 +1,219 @@
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono, type MiddlewareHandler, type Context } from 'hono';
 import { handle } from 'hono/cloudflare-pages';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import {
-  MissingEnvError,
-  createAdminClient,
-  createPublicAuthClient,
-  createUserClient,
-} from '../lib/supabase';
-import {
-  ALLOWED_ROLES,
-  generateTemporaryPassword,
-  isValidEmail,
-  isValidRole,
-  isValidUsername,
-  isValidUuid,
-  jsonError,
-  parseJsonBody,
-  validatePasswordStrength,
-} from '../lib/validation';
-import type { AppContext, UserProfile, UserRole } from '../types';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-const PROFILE_SELECT =
+export type UserRole =
+  | 'admin'
+  | 'manager'
+  | 'technician'
+  | 'it_support'
+  | 'employee';
+
+export interface Env {
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+}
+
+export interface UserProfile {
+  id: string;
+  username: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  is_active: boolean;
+  password_changed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AppVariables {
+  user: UserProfile;
+  accessToken: string;
+}
+
+export interface AppContext {
+  Bindings: Env;
+  Variables: AppVariables;
+}
+
+export interface ApiErrorBody {
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export class MissingEnvError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingEnvError';
+  }
+}
+
+const SERVER_AUTH_OPTIONS = {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false,
+  },
+};
+
+/**
+ * Creates a privileged Supabase client using SUPABASE_SERVICE_ROLE_KEY.
+ * BYPASSES RLS — reserve strictly for Supabase Auth Admin API operations
+ * (e.g., createUser, verify JWT via auth.getUser, admin signOut, updateUserById).
+ */
+export function createAdminClient(env: Env): SupabaseClient {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw new MissingEnvError(
+      'Backend SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured in .dev.vars'
+    );
+  }
+
+  return createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, SERVER_AUTH_OPTIONS);
+}
+
+/**
+ * Creates a public (unauthenticated) Supabase client with SUPABASE_ANON_KEY
+ * for password sign-in and refresh-token exchange.
+ */
+export function createPublicAuthClient(env: Env): SupabaseClient {
+  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
+    throw new MissingEnvError(
+      'Backend SUPABASE_URL and SUPABASE_ANON_KEY must be configured in .dev.vars'
+    );
+  }
+
+  return createClient(
+    env.SUPABASE_URL,
+    env.SUPABASE_ANON_KEY,
+    SERVER_AUTH_OPTIONS
+  );
+}
+
+/**
+ * Creates an RLS-enforced Supabase client scoped to the authenticated user's JWT.
+ * Uses SUPABASE_ANON_KEY + Authorization Bearer token so PostgreSQL RLS policies execute.
+ */
+export function createUserClient(env: Env, accessToken: string): SupabaseClient {
+  if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
+    throw new MissingEnvError(
+      'Backend SUPABASE_URL and SUPABASE_ANON_KEY must be configured in .dev.vars'
+    );
+  }
+
+  return createClient(env.SUPABASE_URL, env.SUPABASE_ANON_KEY, {
+    ...SERVER_AUTH_OPTIONS,
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  });
+}
+
+export const ALLOWED_ROLES: readonly UserRole[] = [
+  'admin',
+  'manager',
+  'technician',
+  'it_support',
+  'employee',
+] as const;
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const USERNAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$/;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidEmail(value: unknown): value is string {
+  return typeof value === 'string' && EMAIL_REGEX.test(value.trim());
+}
+
+export function isValidUsername(value: unknown): value is string {
+  return typeof value === 'string' && USERNAME_REGEX.test(value.trim());
+}
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+export function isValidRole(value: unknown): value is UserRole {
+  return typeof value === 'string' && (ALLOWED_ROLES as readonly string[]).includes(value);
+}
+
+export function validatePasswordStrength(password: unknown): string | null {
+  if (typeof password !== 'string') {
+    return 'Password must be a string';
+  }
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long';
+  }
+  if (password.length > 128) {
+    return 'Password must not exceed 128 characters';
+  }
+  return null;
+}
+
+export function generateTemporaryPassword(length = 14): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*';
+  const all = upper + lower + digits + symbols;
+
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+
+  const chars = [
+    upper[bytes[0] % upper.length],
+    lower[bytes[1] % lower.length],
+    digits[bytes[2] % digits.length],
+    symbols[bytes[3] % symbols.length],
+  ];
+
+  for (let i = 4; i < length; i++) {
+    chars.push(all[bytes[i] % all.length]);
+  }
+
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = bytes[i] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+
+  return chars.join('');
+}
+
+export async function parseJsonBody<T extends Record<string, unknown>>(
+  c: Context
+): Promise<{ data: T | null; error: string | null }> {
+  try {
+    const body = await c.req.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { data: null, error: 'Request body must be a JSON object' };
+    }
+    return { data: body as T, error: null };
+  } catch {
+    return { data: null, error: 'Invalid or malformed JSON request body' };
+  }
+}
+
+export function jsonError(
+  c: Context,
+  status: 400 | 401 | 403 | 404 | 409 | 500,
+  code: string,
+  message: string
+) {
+  return c.json({ error: { code, message } }, status);
+}
+
+export const PROFILE_SELECT =
   'id, username, full_name, email, role, is_active, password_changed_at, created_at, updated_at';
 
-const ASSIGNABLE_STAFF_ROLES = ['employee', 'technician', 'it_support'] as const;
+export const ASSIGNABLE_STAFF_ROLES = ['employee', 'technician', 'it_support'] as const;
 type AssignableStaffRole = (typeof ASSIGNABLE_STAFF_ROLES)[number];
 
-function isAssignableStaffRole(role: UserRole): role is AssignableStaffRole {
+export function isAssignableStaffRole(role: UserRole): role is AssignableStaffRole {
   return (ASSIGNABLE_STAFF_ROLES as readonly UserRole[]).includes(role);
 }
 
@@ -48,7 +235,7 @@ interface TeamAssignment {
   created_at: string;
 }
 
-async function loadOrganizationSummary(userClient: SupabaseClient) {
+export async function loadOrganizationSummary(userClient: SupabaseClient) {
   const [profilesResult, assignmentsResult] = await Promise.all([
     userClient
       .from('profiles')
@@ -148,7 +335,7 @@ async function loadOrganizationSummary(userClient: SupabaseClient) {
  * Reusable auth guard: validates Bearer JWT via Supabase Auth and loads the
  * trusted user profile via an RLS-scoped client (never trusting frontend role claims).
  */
-const requireAuth: MiddlewareHandler<AppContext> = async (c, next) => {
+export const requireAuth: MiddlewareHandler<AppContext> = async (c, next) => {
   const authHeader = c.req.header('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return jsonError(c, 401, 'UNAUTHORIZED', 'Missing or invalid Authorization Bearer token');
@@ -201,13 +388,31 @@ const requireAuth: MiddlewareHandler<AppContext> = async (c, next) => {
 
   c.set('user', profile as UserProfile);
   c.set('accessToken', token);
+
+  const passwordChangeAllowedPaths = new Set([
+    '/api/auth/me',
+    '/api/auth/logout',
+    '/api/auth/change-password',
+  ]);
+  if (
+    profile.password_changed_at === null &&
+    !passwordChangeAllowedPaths.has(c.req.path)
+  ) {
+    return jsonError(
+      c,
+      403,
+      'PASSWORD_CHANGE_REQUIRED',
+      'Change your temporary password before using the application'
+    );
+  }
+
   await next();
 };
 
 /**
  * Reusable role authorization guard.
  */
-function requireRole(...allowedRoles: UserRole[]): MiddlewareHandler<AppContext> {
+export function requireRole(...allowedRoles: UserRole[]): MiddlewareHandler<AppContext> {
   return async (c, next) => {
     const user = c.get('user');
     if (!user) {
@@ -229,9 +434,6 @@ function requireRole(...allowedRoles: UserRole[]): MiddlewareHandler<AppContext>
 
 const app = new Hono<AppContext>().basePath('/api');
 
-// ============================================================================
-// Health Check (Public, non-sensitive boolean flags only)
-// ============================================================================
 app.get('/health', (c) => {
   return c.json({
     status: 'ok',
@@ -247,9 +449,6 @@ app.get('/health', (c) => {
   });
 });
 
-// ============================================================================
-// Authentication Routes (/api/auth/*)
-// ============================================================================
 app.post('/auth/login', async (c) => {
   const { data: body, error: parseErr } = await parseJsonBody<{
     username?: unknown;
@@ -384,8 +583,76 @@ app.get('/auth/me', requireAuth, (c) => {
   return c.json({ user: c.get('user') });
 });
 
-// Ticket records and activity are always read and written through the user's
-// JWT client so PostgreSQL RLS remains the final authorization boundary.
+app.post('/auth/change-password', requireAuth, async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    currentPassword?: unknown;
+    newPassword?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Current password is required');
+  }
+
+  const passwordErr = validatePasswordStrength(body.newPassword);
+  if (passwordErr) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
+  }
+
+  if (body.currentPassword === body.newPassword) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      'New password must be different from your current password'
+    );
+  }
+
+  const user = c.get('user');
+  const publicClient = createPublicAuthClient(c.env);
+  const { error: verifyError } = await publicClient.auth.signInWithPassword({
+    email: user.email,
+    password: body.currentPassword,
+  });
+
+  if (verifyError) {
+    return jsonError(c, 401, 'INVALID_CREDENTIALS', 'Current password is incorrect');
+  }
+
+  const adminClient = createAdminClient(c.env);
+  const { error: updateAuthError } = await adminClient.auth.admin.updateUserById(user.id, {
+    password: body.newPassword as string,
+  });
+
+  if (updateAuthError) {
+    return jsonError(c, 500, 'PASSWORD_UPDATE_FAILED', 'Unable to update password');
+  }
+
+  const changedAt = new Date().toISOString();
+  const { data: updatedProfile, error: profileErr } = await adminClient
+    .from('profiles')
+    .update({ password_changed_at: changedAt })
+    .eq('id', user.id)
+    .select(PROFILE_SELECT)
+    .single();
+
+  if (profileErr || !updatedProfile) {
+    return jsonError(
+      c,
+      500,
+      'PROFILE_UPDATE_FAILED',
+      'Password updated, but failed to update password status timestamp'
+    );
+  }
+
+  return c.json({
+    message: 'Password updated successfully',
+    user: updatedProfile as UserProfile,
+  });
+});
+
 app.get('/tickets', requireAuth, async (c) => {
   const user = c.get('user');
   const client = createUserClient(c.env, c.get('accessToken'));
@@ -499,79 +766,6 @@ app.get('/manager/summary', requireAuth, requireRole('manager'), async (c) => {
   return c.json({ counts: { total: tickets.length, open: tickets.filter((t: any) => t.status === 'open').length, inProgress: tickets.filter((t: any) => t.status === 'in_progress').length, resolved: tickets.filter((t: any) => ['resolved','closed'].includes(t.status)).length }, byStaff });
 });
 
-app.post('/auth/change-password', requireAuth, async (c) => {
-  const { data: body, error: parseErr } = await parseJsonBody<{
-    currentPassword?: unknown;
-    newPassword?: unknown;
-  }>(c);
-  if (parseErr || !body) {
-    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
-  }
-
-  if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
-    return jsonError(c, 400, 'VALIDATION_ERROR', 'Current password is required');
-  }
-
-  const passwordErr = validatePasswordStrength(body.newPassword);
-  if (passwordErr) {
-    return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
-  }
-
-  if (body.currentPassword === body.newPassword) {
-    return jsonError(
-      c,
-      400,
-      'VALIDATION_ERROR',
-      'New password must be different from your current password'
-    );
-  }
-
-  const user = c.get('user');
-  const publicClient = createPublicAuthClient(c.env);
-  const { error: verifyError } = await publicClient.auth.signInWithPassword({
-    email: user.email,
-    password: body.currentPassword,
-  });
-
-  if (verifyError) {
-    return jsonError(c, 401, 'INVALID_CREDENTIALS', 'Current password is incorrect');
-  }
-
-  const adminClient = createAdminClient(c.env);
-  const { error: updateAuthError } = await adminClient.auth.admin.updateUserById(user.id, {
-    password: body.newPassword as string,
-  });
-
-  if (updateAuthError) {
-    return jsonError(c, 500, 'PASSWORD_UPDATE_FAILED', 'Unable to update password');
-  }
-
-  const changedAt = new Date().toISOString();
-  const { data: updatedProfile, error: profileErr } = await adminClient
-    .from('profiles')
-    .update({ password_changed_at: changedAt })
-    .eq('id', user.id)
-    .select(PROFILE_SELECT)
-    .single();
-
-  if (profileErr || !updatedProfile) {
-    return jsonError(
-      c,
-      500,
-      'PROFILE_UPDATE_FAILED',
-      'Password updated, but failed to update password status timestamp'
-    );
-  }
-
-  return c.json({
-    message: 'Password updated successfully',
-    user: updatedProfile as UserProfile,
-  });
-});
-
-// ============================================================================
-// Admin Routes (/api/admin/*) — Protected by requireAuth + requireRole('admin')
-// ============================================================================
 app.use('/admin/*', requireAuth, requireRole('admin'));
 
 app.get('/admin/users', async (c) => {
@@ -665,7 +859,6 @@ app.post('/admin/users', async (c) => {
     username?: unknown;
     fullName?: unknown;
     email?: unknown;
-    temporaryPassword?: unknown;
     role?: unknown;
   }>(c);
   if (parseErr || !body) {
@@ -697,11 +890,7 @@ app.post('/admin/users', async (c) => {
   }
   const email = body.email.trim().toLowerCase();
 
-  const temporaryPassword =
-    body.temporaryPassword === undefined || body.temporaryPassword === ''
-      ? generateTemporaryPassword()
-      : body.temporaryPassword;
-
+  const temporaryPassword = generateTemporaryPassword();
   const passwordErr = validatePasswordStrength(temporaryPassword);
   if (passwordErr) {
     return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
@@ -977,19 +1166,7 @@ app.post('/admin/users/:id/reset-password', async (c) => {
     return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid user id');
   }
 
-  const { data: body, error: parseErr } = await parseJsonBody<{
-    temporaryPassword?: unknown;
-    currentPassword?: unknown;
-  }>(c);
-  if (parseErr || !body) {
-    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
-  }
-
-  const temporaryPassword =
-    body.temporaryPassword === undefined || body.temporaryPassword === ''
-      ? generateTemporaryPassword()
-      : body.temporaryPassword;
-
+  const temporaryPassword = generateTemporaryPassword();
   const passwordErr = validatePasswordStrength(temporaryPassword);
   if (passwordErr) {
     return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
@@ -1012,16 +1189,6 @@ app.post('/admin/users/:id/reset-password', async (c) => {
   if (targetProfile.role === 'admin') {
     return jsonError(c, 403, 'ADMIN_PASSWORD_PROTECTED', 'Administrator passwords must be changed by that administrator after signing in');
   }
-  if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
-    return jsonError(c, 400, 'REAUTH_REQUIRED', 'Enter your current administrator password to continue');
-  }
-  const administrator = c.get('user');
-  const { data: reauthData, error: reauthError } = await createPublicAuthClient(c.env).auth.signInWithPassword({ email: administrator.email, password: body.currentPassword });
-  if (reauthError) return jsonError(c, 401, 'REAUTH_FAILED', 'Administrator password verification failed');
-  if (reauthData.session) {
-    await createAdminClient(c.env).auth.admin.signOut(reauthData.session.access_token, 'local');
-  }
-
   const adminClient = createAdminClient(c.env);
   const { error: resetErr } = await adminClient.auth.admin.updateUserById(userId, {
     password: temporaryPassword as string,
@@ -1031,7 +1198,7 @@ app.post('/admin/users/:id/reset-password', async (c) => {
     return jsonError(c, 500, 'PASSWORD_RESET_FAILED', 'Failed to reset user password');
   }
 
-  // Clear password_changed_at so the user sees the non-blocking reminder after next login
+  // A null password_changed_at forces the user through the change-password flow.
   const { data: updated, error: profileUpdateErr } = await userClient
     .from('profiles')
     .update({ password_changed_at: null })
@@ -1225,9 +1392,6 @@ app.delete('/admin/teams/assign/:id', async (c) => {
   return c.json({ message: 'Staff assignment removed successfully' });
 });
 
-// ============================================================================
-// Manager & Role-Scoped Workspace Routes
-// ============================================================================
 app.get('/manager/team', requireAuth, requireRole('manager'), async (c) => {
   const token = c.get('accessToken');
   const user = c.get('user');

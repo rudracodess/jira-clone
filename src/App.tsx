@@ -46,16 +46,20 @@ function AppContent() {
     return <LoginPage />;
   }
 
+  const mustChangePassword = user.password_changed_at === null;
+
   // Authenticated role-scoped shell
   return (
     <AppShell
       user={user}
       onLogout={() => void handleLogout()}
-      activeNavId={activeNavId}
-      onSelectNav={setActiveNavId}
+      activeNavId={mustChangePassword ? 'change-password' : activeNavId}
+      onSelectNav={(id) => {
+        if (!mustChangePassword || id === 'change-password') setActiveNavId(id);
+      }}
     >
       <Suspense fallback={<PageLoading />}>
-      {activeNavId === 'change-password' ? (
+      {mustChangePassword || activeNavId === 'change-password' ? (
         <ChangePasswordPage />
       ) : ['complaints','my-tickets','hardware-queue','software-queue','raise-complaint','my-complaints'].includes(activeNavId) ? (
         <TicketWorkspacePage user={user} token={accessToken} view={activeNavId === 'hardware-queue' || activeNavId === 'software-queue' ? 'queue' : activeNavId === 'my-tickets' ? 'my-tickets' : activeNavId} />

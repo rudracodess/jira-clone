@@ -1,3 +1,6 @@
 {
-    "chat.disableAIFeatures": false
+    "chat.disableAIFeatures": false,
+    "json.schemaDownload.trustedDomains": {
+        "https://supabase.com/schemas/": true
+    }
 }
