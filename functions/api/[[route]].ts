@@ -1,0 +1,1312 @@
+import { Hono, type MiddlewareHandler } from 'hono';
+import { handle } from 'hono/cloudflare-pages';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  MissingEnvError,
+  createAdminClient,
+  createPublicAuthClient,
+  createUserClient,
+} from '../lib/supabase';
+import {
+  ALLOWED_ROLES,
+  generateTemporaryPassword,
+  isValidEmail,
+  isValidRole,
+  isValidUsername,
+  isValidUuid,
+  jsonError,
+  parseJsonBody,
+  validatePasswordStrength,
+} from '../lib/validation';
+import type { AppContext, UserProfile, UserRole } from '../types';
+
+const PROFILE_SELECT =
+  'id, username, full_name, email, role, is_active, password_changed_at, created_at, updated_at';
+
+const ASSIGNABLE_STAFF_ROLES = ['employee', 'technician', 'it_support'] as const;
+type AssignableStaffRole = (typeof ASSIGNABLE_STAFF_ROLES)[number];
+
+function isAssignableStaffRole(role: UserRole): role is AssignableStaffRole {
+  return (ASSIGNABLE_STAFF_ROLES as readonly UserRole[]).includes(role);
+}
+
+interface AssignableStaffProfile {
+  id: string;
+  username: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+interface TeamAssignment {
+  id: string;
+  manager_id: string;
+  member_id: string;
+  assigned_by: string | null;
+  created_at: string;
+}
+
+async function loadOrganizationSummary(userClient: SupabaseClient) {
+  const [profilesResult, assignmentsResult] = await Promise.all([
+    userClient
+      .from('profiles')
+      .select('id, username, full_name, email, role, is_active, created_at')
+      .order('full_name', { ascending: true }),
+    userClient
+      .from('manager_staff_assignments')
+      .select('id, manager_id, member_id, assigned_by, created_at')
+      .order('created_at', { ascending: true }),
+  ]);
+
+  if (profilesResult.error) {
+    return { data: null, error: 'Failed to load organization profiles' };
+  }
+  if (assignmentsResult.error) {
+    return { data: null, error: 'Failed to load manager assignments' };
+  }
+
+  const profiles = (profilesResult.data ?? []) as AssignableStaffProfile[];
+  const assignments = (assignmentsResult.data ?? []) as TeamAssignment[];
+  const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
+  const countsByRole = Object.fromEntries(
+    ALLOWED_ROLES.map((role) => [
+      role,
+      {
+        total: profiles.filter((profile) => profile.role === role).length,
+        active: profiles.filter((profile) => profile.role === role && profile.is_active).length,
+        inactive: profiles.filter((profile) => profile.role === role && !profile.is_active).length,
+      },
+    ])
+  ) as Record<UserRole, { total: number; active: number; inactive: number }>;
+
+  const managerProfiles = profiles.filter((profile) => profile.role === 'manager');
+  const teamByManager = new Map(
+    managerProfiles.map((manager) => [
+      manager.id,
+      {
+        manager,
+        assignments: [] as Array<TeamAssignment & { member: AssignableStaffProfile }>,
+        staffCounts: { employee: 0, technician: 0, it_support: 0, total: 0 },
+      },
+    ])
+  );
+  const assignedProfileIds = new Set<string>();
+  const assignmentSummaries: Array<
+    TeamAssignment & { manager: AssignableStaffProfile; member: AssignableStaffProfile }
+  > = [];
+
+  for (const assignment of assignments) {
+    const manager = profileById.get(assignment.manager_id);
+    const member = profileById.get(assignment.member_id);
+    if (!manager || !member || manager.role !== 'manager') continue;
+
+    const team = teamByManager.get(manager.id);
+    if (!team || !isAssignableStaffRole(member.role)) continue;
+
+    team.assignments.push({ ...assignment, member });
+    team.staffCounts[member.role] += 1;
+    team.staffCounts.total += 1;
+    assignedProfileIds.add(member.id);
+    assignmentSummaries.push({ ...assignment, manager, member });
+  }
+
+  const teams = Array.from(teamByManager.values());
+  const unassignedStaff = profiles.filter(
+    (profile) => isAssignableStaffRole(profile.role) && !assignedProfileIds.has(profile.id)
+  );
+  const unassignedByRole = Object.fromEntries(
+    ASSIGNABLE_STAFF_ROLES.map((role) => [
+      role,
+      unassignedStaff.filter((profile) => profile.role === role).length,
+    ])
+  ) as Record<(typeof ASSIGNABLE_STAFF_ROLES)[number], number>;
+
+  return {
+    data: {
+      totals: {
+        users: profiles.length,
+        activeUsers: profiles.filter((profile) => profile.is_active).length,
+        inactiveUsers: profiles.filter((profile) => !profile.is_active).length,
+        managers: managerProfiles.length,
+      },
+      countsByRole,
+      unassignedByRole,
+      teams,
+      assignmentSummaries,
+      unassignedStaff,
+      assignableStaff: profiles.filter(
+        (profile) => profile.is_active && isAssignableStaffRole(profile.role)
+      ),
+    },
+    error: null,
+  };
+}
+
+/**
+ * Reusable auth guard: validates Bearer JWT via Supabase Auth and loads the
+ * trusted user profile via an RLS-scoped client (never trusting frontend role claims).
+ */
+const requireAuth: MiddlewareHandler<AppContext> = async (c, next) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return jsonError(c, 401, 'UNAUTHORIZED', 'Missing or invalid Authorization Bearer token');
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return jsonError(c, 401, 'UNAUTHORIZED', 'Empty Bearer token');
+  }
+
+  const adminClient = createAdminClient(c.env);
+  const {
+    data: { user: authUser },
+    error: authError,
+  } = await adminClient.auth.getUser(token);
+
+  if (authError || !authUser) {
+    return jsonError(
+      c,
+      401,
+      'INVALID_TOKEN',
+      'Session token is invalid or expired. Please sign in again.'
+    );
+  }
+
+  const userClient = createUserClient(c.env, token);
+  const { data: profile, error: profileError } = await userClient
+    .from('profiles')
+    .select(PROFILE_SELECT)
+    .eq('id', authUser.id)
+    .single();
+
+  if (profileError || !profile) {
+    return jsonError(
+      c,
+      401,
+      'PROFILE_NOT_FOUND',
+      'Authenticated user does not have an active helpdesk profile'
+    );
+  }
+
+  if (!profile.is_active) {
+    return jsonError(
+      c,
+      403,
+      'ACCOUNT_DISABLED',
+      'Your account has been disabled. Contact an administrator.'
+    );
+  }
+
+  c.set('user', profile as UserProfile);
+  c.set('accessToken', token);
+  await next();
+};
+
+/**
+ * Reusable role authorization guard.
+ */
+function requireRole(...allowedRoles: UserRole[]): MiddlewareHandler<AppContext> {
+  return async (c, next) => {
+    const user = c.get('user');
+    if (!user) {
+      return jsonError(c, 401, 'UNAUTHORIZED', 'Authentication is required');
+    }
+
+    if (!allowedRoles.includes(user.role)) {
+      return jsonError(
+        c,
+        403,
+        'FORBIDDEN',
+        'You do not have permission to access this resource'
+      );
+    }
+
+    await next();
+  };
+}
+
+const app = new Hono<AppContext>().basePath('/api');
+
+// ============================================================================
+// Health Check (Public, non-sensitive boolean flags only)
+// ============================================================================
+app.get('/health', (c) => {
+  return c.json({
+    status: 'ok',
+    service: 'it-helpdesk-api',
+    runtime: 'cloudflare-pages-hono',
+    timestamp: new Date().toISOString(),
+    supabaseHost: c.env?.SUPABASE_URL ? new URL(c.env.SUPABASE_URL).hostname : null,
+    envConfigured: {
+      supabaseUrl: Boolean(c.env?.SUPABASE_URL),
+      supabaseAnonKey: Boolean(c.env?.SUPABASE_ANON_KEY),
+      supabaseServiceRoleKey: Boolean(c.env?.SUPABASE_SERVICE_ROLE_KEY),
+    },
+  });
+});
+
+// ============================================================================
+// Authentication Routes (/api/auth/*)
+// ============================================================================
+app.post('/auth/login', async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    username?: unknown;
+    password?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  const rawUsername = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+
+  if (!rawUsername || rawUsername.length > 64 || !password) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Username and password are required');
+  }
+
+  // Resolve username -> email securely on backend (never exposed before auth)
+  const adminClient = createAdminClient(c.env);
+  const { data: resolvedProfile, error: lookupErr } = await adminClient
+    .from('profiles')
+    .select('id, email, is_active')
+    .ilike('username', rawUsername)
+    .maybeSingle();
+
+  if (lookupErr || !resolvedProfile) {
+    return jsonError(c, 401, 'INVALID_CREDENTIALS', 'Invalid username or password');
+  }
+
+  const publicClient = createPublicAuthClient(c.env);
+  const { data: authData, error: signInError } = await publicClient.auth.signInWithPassword({
+    email: resolvedProfile.email,
+    password,
+  });
+
+  if (signInError || !authData.session || !authData.user) {
+    return jsonError(c, 401, 'INVALID_CREDENTIALS', 'Invalid username or password');
+  }
+
+  const userClient = createUserClient(c.env, authData.session.access_token);
+  const { data: profile, error: profileError } = await userClient
+    .from('profiles')
+    .select(PROFILE_SELECT)
+    .eq('id', authData.user.id)
+    .single();
+
+  if (profileError || !profile) {
+    return jsonError(
+      c,
+      403,
+      'PROFILE_MISSING',
+      'User profile is not provisioned. Contact your administrator.'
+    );
+  }
+
+  if (!profile.is_active) {
+    await adminClient.auth.admin.signOut(authData.session.access_token, 'local');
+    return jsonError(
+      c,
+      403,
+      'ACCOUNT_DISABLED',
+      'Your account has been disabled. Contact an administrator.'
+    );
+  }
+
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    session: {
+      access_token: authData.session.access_token,
+      refresh_token: authData.session.refresh_token,
+      expires_at: authData.session.expires_at ?? null,
+    },
+    user: profile as UserProfile,
+  });
+});
+
+app.post('/auth/refresh', async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    refreshToken?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  if (typeof body.refreshToken !== 'string' || !body.refreshToken.trim()) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'refreshToken is required');
+  }
+
+  const publicClient = createPublicAuthClient(c.env);
+  const { data, error } = await publicClient.auth.refreshSession({
+    refresh_token: body.refreshToken.trim(),
+  });
+
+  if (error || !data.session || !data.user) {
+    return jsonError(c, 401, 'INVALID_REFRESH_TOKEN', 'Session expired. Please sign in again.');
+  }
+
+  const userClient = createUserClient(c.env, data.session.access_token);
+  const { data: profile, error: profileError } = await userClient
+    .from('profiles')
+    .select(PROFILE_SELECT)
+    .eq('id', data.user.id)
+    .single();
+
+  if (profileError || !profile || !profile.is_active) {
+    return jsonError(c, 403, 'ACCOUNT_DISABLED', 'Account is disabled or unavailable.');
+  }
+
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    session: {
+      access_token: data.session.access_token,
+      refresh_token: data.session.refresh_token,
+      expires_at: data.session.expires_at ?? null,
+    },
+    user: profile as UserProfile,
+  });
+});
+
+app.post('/auth/logout', requireAuth, async (c) => {
+  const token = c.get('accessToken');
+  const adminClient = createAdminClient(c.env);
+  const { error } = await adminClient.auth.admin.signOut(token, 'local');
+
+  if (error) {
+    return jsonError(c, 500, 'LOGOUT_FAILED', 'Failed to revoke active session');
+  }
+
+  return c.json({ message: 'Logged out successfully' });
+});
+
+app.get('/auth/me', requireAuth, (c) => {
+  return c.json({ user: c.get('user') });
+});
+
+// Ticket records and activity are always read and written through the user's
+// JWT client so PostgreSQL RLS remains the final authorization boundary.
+app.get('/tickets', requireAuth, async (c) => {
+  const user = c.get('user');
+  const client = createUserClient(c.env, c.get('accessToken'));
+  let query = client.from('tickets').select('id,ticket_number,requester_id,category,subject,description,priority,status,assigned_to,created_at,updated_at,resolved_at').order('updated_at', { ascending: false });
+  const view = c.req.query('view');
+  if (view === 'mine' && user.role === 'employee') query = query.eq('requester_id', user.id);
+  if (view === 'assigned' && (user.role === 'technician' || user.role === 'it_support')) query = query.eq('assigned_to', user.id);
+  if (view === 'queue' && user.role === 'technician') query = query.eq('category', 'hardware').is('assigned_to', null).in('status', ['open', 'in_progress']);
+  if (view === 'queue' && user.role === 'it_support') query = query.eq('category', 'software').is('assigned_to', null).in('status', ['open', 'in_progress']);
+  const { data, error } = await query.limit(250);
+  if (error) return jsonError(c, 500, 'TICKET_QUERY_FAILED', 'Unable to load tickets');
+  return c.json({ tickets: data ?? [] });
+});
+
+app.post('/tickets', requireAuth, requireRole('employee'), async (c) => {
+  const parsed = await parseJsonBody<{category?: unknown; subject?: unknown; description?: unknown; priority?: unknown}>(c);
+  const body = parsed.data;
+  if (parsed.error || !body) return jsonError(c, 400, 'INVALID_REQUEST', parsed.error ?? 'Invalid request body');
+  if (!['hardware','software'].includes(String(body.category))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Choose Hardware or Software');
+  const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  if (subject.length < 4 || subject.length > 160 || description.length < 10 || description.length > 10000) return jsonError(c, 400, 'VALIDATION_ERROR', 'Subject must be 4–160 characters and details 10–10,000 characters');
+  const priority = ['low','medium','high','critical'].includes(String(body.priority)) ? body.priority : 'medium';
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data: ticket, error } = await client.from('tickets').insert({ requester_id: c.get('user').id, category: body.category, subject, description, priority }).select('*').single();
+  if (error || !ticket) return jsonError(c, 500, 'TICKET_CREATE_FAILED', 'Unable to create complaint');
+  return c.json({ ticket }, 201);
+});
+
+app.get('/tickets/:id/activity', requireAuth, async (c) => {
+  if (!isValidUuid(c.req.param('id'))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data, error } = await client.from('ticket_activity').select('id,ticket_id,actor_id,kind,body,created_at').eq('ticket_id', c.req.param('id')).order('created_at');
+  if (error) return jsonError(c, 404, 'TICKET_NOT_FOUND', 'Ticket not found or unavailable');
+  return c.json({ activity: data ?? [] });
+});
+
+app.post('/tickets/:id/activity', requireAuth, async (c) => {
+  if (!isValidUuid(c.req.param('id'))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const parsed = await parseJsonBody<{body?: unknown}>(c);
+  const message = typeof parsed.data?.body === 'string' ? parsed.data.body.trim() : '';
+  if (parsed.error || message.length < 1 || message.length > 5000) return jsonError(c, 400, 'VALIDATION_ERROR', 'Comment must be 1–5,000 characters');
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data: ticket } = await client.from('tickets').select('id,status,requester_id').eq('id', c.req.param('id')).maybeSingle();
+  if (!ticket) return jsonError(c, 404, 'TICKET_NOT_FOUND', 'Ticket not found or unavailable');
+  const { data, error } = await client.rpc('add_ticket_comment', {
+    p_ticket_id: ticket.id,
+    p_body: message,
+  });
+  if (error || !data) return jsonError(c, 403, 'COMMENT_FAILED', 'You cannot comment on this ticket');
+  return c.json({ activity: data }, 201);
+});
+
+app.patch('/tickets/:id/status', requireAuth, async (c) => {
+  if (!isValidUuid(c.req.param('id'))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const user = c.get('user');
+  const parsed = await parseJsonBody<{status?: unknown; remark?: unknown}>(c);
+  const status = parsed.data?.status;
+  const remark = typeof parsed.data?.remark === 'string' ? parsed.data.remark.trim() : '';
+  if (parsed.error || !['open','in_progress','resolved','closed'].includes(String(status)) || remark.length > 5000) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket status or remark');
+  }
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data: existing } = await client.from('tickets').select('id,category,status,requester_id,assigned_to').eq('id', c.req.param('id')).maybeSingle();
+  if (!existing) return jsonError(c, 404, 'TICKET_NOT_FOUND', 'Ticket not found or unavailable');
+  const isStaff = user.role === 'technician' || user.role === 'it_support';
+  const requesterReopen = user.role === 'employee' && existing.requester_id === user.id && ['resolved','closed'].includes(existing.status) && status === 'open';
+  if (!requesterReopen && (!isStaff || (existing.category === 'hardware' ? user.role !== 'technician' : user.role !== 'it_support'))) return jsonError(c, 403, 'FORBIDDEN', 'You cannot change this ticket status');
+  if (isStaff && existing.assigned_to !== user.id) return jsonError(c, 403, 'FORBIDDEN', 'Claim this ticket before updating it');
+  const { data, error } = await client.rpc('update_ticket_status', {
+    p_ticket_id: existing.id,
+    p_status: String(status),
+    p_remark: remark || null,
+  });
+  if (error || !data) return jsonError(c, 403, 'STATUS_UPDATE_FAILED', 'Unable to update ticket status');
+  return c.json({ ticket: data });
+});
+
+app.post('/tickets/:id/claim', requireAuth, requireRole('technician','it_support'), async (c) => {
+  if (!isValidUuid(c.req.param('id'))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const user = c.get('user');
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const category = user.role === 'technician' ? 'hardware' : 'software';
+  const { data, error } = await client.from('tickets').update({ assigned_to: user.id, status: 'in_progress' }).eq('id', c.req.param('id')).eq('category', category).is('assigned_to', null).in('status', ['open','in_progress']).select('*').maybeSingle();
+  if (error || !data) return jsonError(c, 409, 'CLAIM_FAILED', 'Ticket is no longer available in your queue');
+  return c.json({ ticket: data });
+});
+
+app.get('/manager/summary', requireAuth, requireRole('manager'), async (c) => {
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data: assignments, error: assignmentsError } = await client.from('manager_staff_assignments').select('member_id').eq('manager_id', c.get('user').id);
+  if (assignmentsError) return jsonError(c, 500, 'TEAM_QUERY_FAILED', 'Unable to load assigned staff');
+  const memberIds = (assignments ?? []).map((row) => row.member_id);
+  let staff: Array<{id: string; full_name: string; role: string}> = [];
+  if (memberIds.length) {
+    const { data, error: staffError } = await client.from('profiles').select('id,role,full_name').in('id', memberIds);
+    if (staffError) return jsonError(c, 500, 'TEAM_QUERY_FAILED', 'Unable to load assigned support staff');
+    staff = (data ?? []).filter((profile) => profile.role === 'technician' || profile.role === 'it_support');
+  }
+  const ids = staff.map((profile) => profile.id);
+  let tickets: unknown[] = [];
+  if (ids.length) {
+    const { data, error } = await client.from('tickets').select('id,status,assigned_to').in('assigned_to', ids);
+    if (error) return jsonError(c, 500, 'TICKET_QUERY_FAILED', 'Unable to load team workload');
+    tickets = data ?? [];
+  }
+  const byStaff = staff.map((member) => {
+    const assigned = (tickets as Array<{assigned_to: string; status: string}>).filter((ticket) => ticket.assigned_to === member.id);
+    return { id: member.id, full_name: member.full_name, role: member.role, total: assigned.length, open: assigned.filter((ticket) => ticket.status === 'open').length, inProgress: assigned.filter((ticket) => ticket.status === 'in_progress').length, resolved: assigned.filter((ticket) => ['resolved','closed'].includes(ticket.status)).length };
+  });
+  return c.json({ counts: { total: tickets.length, open: tickets.filter((t: any) => t.status === 'open').length, inProgress: tickets.filter((t: any) => t.status === 'in_progress').length, resolved: tickets.filter((t: any) => ['resolved','closed'].includes(t.status)).length }, byStaff });
+});
+
+app.post('/auth/change-password', requireAuth, async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    currentPassword?: unknown;
+    newPassword?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Current password is required');
+  }
+
+  const passwordErr = validatePasswordStrength(body.newPassword);
+  if (passwordErr) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
+  }
+
+  if (body.currentPassword === body.newPassword) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      'New password must be different from your current password'
+    );
+  }
+
+  const user = c.get('user');
+  const publicClient = createPublicAuthClient(c.env);
+  const { error: verifyError } = await publicClient.auth.signInWithPassword({
+    email: user.email,
+    password: body.currentPassword,
+  });
+
+  if (verifyError) {
+    return jsonError(c, 401, 'INVALID_CREDENTIALS', 'Current password is incorrect');
+  }
+
+  const adminClient = createAdminClient(c.env);
+  const { error: updateAuthError } = await adminClient.auth.admin.updateUserById(user.id, {
+    password: body.newPassword as string,
+  });
+
+  if (updateAuthError) {
+    return jsonError(c, 500, 'PASSWORD_UPDATE_FAILED', 'Unable to update password');
+  }
+
+  const changedAt = new Date().toISOString();
+  const { data: updatedProfile, error: profileErr } = await adminClient
+    .from('profiles')
+    .update({ password_changed_at: changedAt })
+    .eq('id', user.id)
+    .select(PROFILE_SELECT)
+    .single();
+
+  if (profileErr || !updatedProfile) {
+    return jsonError(
+      c,
+      500,
+      'PROFILE_UPDATE_FAILED',
+      'Password updated, but failed to update password status timestamp'
+    );
+  }
+
+  return c.json({
+    message: 'Password updated successfully',
+    user: updatedProfile as UserProfile,
+  });
+});
+
+// ============================================================================
+// Admin Routes (/api/admin/*) — Protected by requireAuth + requireRole('admin')
+// ============================================================================
+app.use('/admin/*', requireAuth, requireRole('admin'));
+
+app.get('/admin/users', async (c) => {
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+
+  const { data, error } = await userClient
+    .from('profiles')
+    .select(PROFILE_SELECT)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to fetch user profiles');
+  }
+
+  return c.json({ users: (data ?? []) as UserProfile[] });
+});
+
+app.get('/admin/dashboard', async (c) => {
+  const userClient = createUserClient(c.env, c.get('accessToken'));
+  const { data, error } = await loadOrganizationSummary(userClient);
+  if (error || !data) {
+    return jsonError(c, 500, 'DASHBOARD_QUERY_FAILED', error ?? 'Failed to load dashboard');
+  }
+  return c.json({ dashboard: data });
+});
+
+app.get('/admin/reports/staffing', async (c) => {
+  const userClient = createUserClient(c.env, c.get('accessToken'));
+  const { data, error } = await loadOrganizationSummary(userClient);
+  if (error || !data) {
+    return jsonError(c, 500, 'REPORT_QUERY_FAILED', error ?? 'Failed to load staffing report');
+  }
+  return c.json({ report: data });
+});
+
+app.get('/admin/reports/tickets', async (c) => {
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const keys = ['open','in_progress','resolved','closed','hardware','software'];
+  const results = await Promise.all(keys.map((key) => {
+    const column = key === 'hardware' || key === 'software' ? 'category' : 'status';
+    return client.from('tickets').select('id', { count: 'exact', head: true }).eq(column, key);
+  }));
+  if (results.some((result) => result.error)) return jsonError(c, 500, 'REPORT_QUERY_FAILED', 'Unable to load ticket statistics');
+  const counts = Object.fromEntries(keys.map((key, index) => [key, results[index].count ?? 0]));
+  return c.json({ ticketStats: { ...counts, total: counts.open + counts.in_progress + counts.resolved + counts.closed } });
+});
+
+app.patch('/admin/tickets/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUuid(id)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const parsed = await parseJsonBody<{assignedTo?: unknown; status?: unknown; priority?: unknown}>(c);
+  const body = parsed.data;
+  if (parsed.error || !body) return jsonError(c, 400, 'INVALID_REQUEST', parsed.error ?? 'Invalid body');
+  if (body.status !== undefined && !['open','in_progress','resolved','closed'].includes(String(body.status))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid status');
+  if (body.priority !== undefined && !['low','medium','high','critical'].includes(String(body.priority))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid priority');
+  if (body.assignedTo !== undefined && body.assignedTo !== null && !isValidUuid(body.assignedTo)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid assignee');
+  const client = createUserClient(c.env, c.get('accessToken'));
+  const { data: ticket } = await client.from('tickets').select('id,category,status,assigned_to').eq('id', id).maybeSingle();
+  if (!ticket) return jsonError(c, 404, 'TICKET_NOT_FOUND', 'Ticket not found');
+  if (typeof body.assignedTo === 'string') {
+    const { data: assignee } = await client.from('profiles').select('id,role,is_active').eq('id', body.assignedTo).maybeSingle();
+    const requiredRole = ticket.category === 'hardware' ? 'technician' : 'it_support';
+    if (!assignee || assignee.role !== requiredRole || !assignee.is_active) return jsonError(c, 400, 'INVALID_ASSIGNEE', 'Select an active staff member for this complaint category');
+  }
+  const updates: Record<string, unknown> = {};
+  if (body.assignedTo !== undefined) updates.assigned_to = body.assignedTo;
+  if (body.status !== undefined) { updates.status = body.status; updates.resolved_at = body.status === 'resolved' || body.status === 'closed' ? new Date().toISOString() : null; }
+  if (body.priority !== undefined) updates.priority = body.priority;
+  if (!Object.keys(updates).length) return jsonError(c, 400, 'VALIDATION_ERROR', 'Provide an assignment, status, or priority update');
+  const { data, error } = await client.from('tickets').update(updates).eq('id', id).select('*').single();
+  if (error || !data) return jsonError(c, 500, 'TICKET_UPDATE_FAILED', 'Unable to update complaint');
+  return c.json({ticket: data});
+});
+
+app.get('/admin/teams', async (c) => {
+  const userClient = createUserClient(c.env, c.get('accessToken'));
+  const { data, error } = await loadOrganizationSummary(userClient);
+  if (error || !data) {
+    return jsonError(c, 500, 'TEAM_QUERY_FAILED', error ?? 'Failed to load teams');
+  }
+  return c.json({
+    managers: data.teams,
+    assignableStaff: data.assignableStaff,
+    unassignedStaff: data.unassignedStaff,
+  });
+});
+
+app.post('/admin/users', async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    username?: unknown;
+    fullName?: unknown;
+    email?: unknown;
+    temporaryPassword?: unknown;
+    role?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  if (!isValidUsername(body.username)) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      'username must be 3-32 characters (letters, numbers, ., _, -) starting with a letter or number'
+    );
+  }
+  const username = body.username.trim().toLowerCase();
+
+  const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+  if (fullName.length < 2 || fullName.length > 120) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      'fullName must be between 2 and 120 characters'
+    );
+  }
+
+  if (!isValidEmail(body.email)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'A valid email address is required');
+  }
+  const email = body.email.trim().toLowerCase();
+
+  const temporaryPassword =
+    body.temporaryPassword === undefined || body.temporaryPassword === ''
+      ? generateTemporaryPassword()
+      : body.temporaryPassword;
+
+  const passwordErr = validatePasswordStrength(temporaryPassword);
+  if (passwordErr) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
+  }
+
+  if (!isValidRole(body.role)) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      `role must be one of: ${ALLOWED_ROLES.join(', ')}`
+    );
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+  const adminClient = createAdminClient(c.env);
+
+  const { data: existingUsername } = await userClient
+    .from('profiles')
+    .select('id')
+    .ilike('username', username)
+    .maybeSingle();
+
+  if (existingUsername) {
+    return jsonError(c, 409, 'USERNAME_EXISTS', 'An account with this username already exists');
+  }
+
+  const { data: existingEmail } = await userClient
+    .from('profiles')
+    .select('id')
+    .ilike('email', email)
+    .maybeSingle();
+
+  if (existingEmail) {
+    return jsonError(c, 409, 'EMAIL_EXISTS', 'An account with this email already exists');
+  }
+
+  const { data: authCreated, error: authErr } = await adminClient.auth.admin.createUser({
+    email,
+    password: temporaryPassword as string,
+    email_confirm: true,
+    user_metadata: {
+      full_name: fullName,
+      username,
+    },
+  });
+
+  if (authErr || !authCreated.user) {
+    const msg = authErr?.message ?? 'Unable to create auth user';
+    if (msg.toLowerCase().includes('already') || msg.toLowerCase().includes('exists')) {
+      return jsonError(c, 409, 'EMAIL_EXISTS', 'An account with this email already exists');
+    }
+    return jsonError(c, 400, 'USER_CREATE_FAILED', msg);
+  }
+
+  const { data: insertedProfile, error: profileErr } = await userClient
+    .from('profiles')
+    .insert({
+      id: authCreated.user.id,
+      username,
+      full_name: fullName,
+      email,
+      role: body.role,
+      is_active: true,
+    })
+    .select(PROFILE_SELECT)
+    .single();
+
+  if (profileErr || !insertedProfile) {
+    await adminClient.auth.admin.deleteUser(authCreated.user.id);
+    if (profileErr?.code === '23505') {
+      return jsonError(c, 409, 'DUPLICATE_USER', 'Username or email already exists');
+    }
+    return jsonError(c, 500, 'PROFILE_CREATE_FAILED', 'Failed to create user profile');
+  }
+
+  c.header('Cache-Control', 'no-store');
+  return c.json(
+    {
+      user: insertedProfile as UserProfile,
+      temporaryPassword: temporaryPassword as string,
+    },
+    201
+  );
+});
+
+app.put('/admin/users/:id', async (c) => {
+  const userId = c.req.param('id');
+  if (!isValidUuid(userId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid user id');
+  }
+
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    username?: unknown;
+    fullName?: unknown;
+    role?: unknown;
+    isActive?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  const updates: Record<string, unknown> = {};
+
+  if (body.username !== undefined) {
+    if (!isValidUsername(body.username)) {
+      return jsonError(
+        c,
+        400,
+        'VALIDATION_ERROR',
+        'username must be 3-32 characters (letters, numbers, ., _, -) starting with a letter or number'
+      );
+    }
+    updates.username = body.username.trim().toLowerCase();
+  }
+
+  if (body.fullName !== undefined) {
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    if (fullName.length < 2 || fullName.length > 120) {
+      return jsonError(
+        c,
+        400,
+        'VALIDATION_ERROR',
+        'fullName must be between 2 and 120 characters'
+      );
+    }
+    updates.full_name = fullName;
+  }
+
+  if (body.role !== undefined) {
+    if (!isValidRole(body.role)) {
+      return jsonError(
+        c,
+        400,
+        'VALIDATION_ERROR',
+        `role must be one of: ${ALLOWED_ROLES.join(', ')}`
+      );
+    }
+    updates.role = body.role;
+  }
+
+  if (userId === c.get('user').id && updates.role !== undefined && updates.role !== 'admin') {
+    return jsonError(c, 400, 'INVALID_OPERATION', 'Administrators cannot change their own role');
+  }
+
+  if (body.isActive !== undefined) {
+    if (typeof body.isActive !== 'boolean') {
+      return jsonError(c, 400, 'VALIDATION_ERROR', 'isActive must be a boolean');
+    }
+    const currentAdmin = c.get('user');
+    if (userId === currentAdmin.id && !body.isActive) {
+      return jsonError(c, 400, 'INVALID_OPERATION', 'Administrators cannot disable themselves');
+    }
+    updates.is_active = body.isActive;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'At least one field must be provided to update');
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+
+  if (typeof updates.username === 'string') {
+    const { data: conflict } = await userClient
+      .from('profiles')
+      .select('id')
+      .ilike('username', updates.username)
+      .neq('id', userId)
+      .maybeSingle();
+    if (conflict) {
+      return jsonError(c, 409, 'USERNAME_EXISTS', 'Username is already in use');
+    }
+  }
+
+  const { data: updated, error } = await userClient
+    .from('profiles')
+    .update(updates)
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === '23505') {
+      return jsonError(c, 409, 'USERNAME_EXISTS', 'Username is already in use');
+    }
+    return jsonError(c, 500, 'UPDATE_FAILED', 'Failed to update user');
+  }
+  if (!updated) {
+    return jsonError(c, 404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  return c.json({ user: updated as UserProfile });
+});
+
+app.patch('/admin/users/:id/role', async (c) => {
+  const userId = c.req.param('id');
+  if (!isValidUuid(userId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid user id');
+  }
+
+  const { data: body, error: parseErr } = await parseJsonBody<{ role?: unknown }>(c);
+  if (parseErr || !body || !isValidRole(body.role)) {
+    return jsonError(
+      c,
+      400,
+      'VALIDATION_ERROR',
+      `role must be one of: ${ALLOWED_ROLES.join(', ')}`
+    );
+  }
+  if (userId === c.get('user').id && body.role !== 'admin') {
+    return jsonError(c, 400, 'INVALID_OPERATION', 'Administrators cannot change their own role');
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+  const { data: updated, error } = await userClient
+    .from('profiles')
+    .update({ role: body.role })
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .maybeSingle();
+
+  if (error) {
+    return jsonError(c, 500, 'UPDATE_FAILED', 'Failed to update user role');
+  }
+  if (!updated) {
+    return jsonError(c, 404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  return c.json({ user: updated as UserProfile });
+});
+
+app.patch('/admin/users/:id/status', async (c) => {
+  const userId = c.req.param('id');
+  if (!isValidUuid(userId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid user id');
+  }
+
+  const { data: body, error: parseErr } = await parseJsonBody<{ isActive?: unknown }>(c);
+  if (parseErr || !body || typeof body.isActive !== 'boolean') {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'isActive must be a boolean');
+  }
+
+  const currentAdmin = c.get('user');
+  if (userId === currentAdmin.id && !body.isActive) {
+    return jsonError(c, 400, 'INVALID_OPERATION', 'Administrators cannot disable themselves');
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+  const { data: updated, error } = await userClient
+    .from('profiles')
+    .update({ is_active: body.isActive })
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .maybeSingle();
+
+  if (error) {
+    return jsonError(c, 500, 'UPDATE_FAILED', 'Failed to update account status');
+  }
+  if (!updated) {
+    return jsonError(c, 404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  return c.json({ user: updated as UserProfile });
+});
+
+app.post('/admin/users/:id/reset-password', async (c) => {
+  const userId = c.req.param('id');
+  if (!isValidUuid(userId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid user id');
+  }
+
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    temporaryPassword?: unknown;
+    currentPassword?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  const temporaryPassword =
+    body.temporaryPassword === undefined || body.temporaryPassword === ''
+      ? generateTemporaryPassword()
+      : body.temporaryPassword;
+
+  const passwordErr = validatePasswordStrength(temporaryPassword);
+  if (passwordErr) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+  const { data: targetProfile, error: lookupErr } = await userClient
+    .from('profiles')
+    .select('id,role')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (lookupErr) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to verify target user');
+  }
+  if (!targetProfile) {
+    return jsonError(c, 404, 'USER_NOT_FOUND', 'User not found');
+  }
+  if (targetProfile.role === 'admin') {
+    return jsonError(c, 403, 'ADMIN_PASSWORD_PROTECTED', 'Administrator passwords must be changed by that administrator after signing in');
+  }
+  if (typeof body.currentPassword !== 'string' || !body.currentPassword) {
+    return jsonError(c, 400, 'REAUTH_REQUIRED', 'Enter your current administrator password to continue');
+  }
+  const administrator = c.get('user');
+  const { data: reauthData, error: reauthError } = await createPublicAuthClient(c.env).auth.signInWithPassword({ email: administrator.email, password: body.currentPassword });
+  if (reauthError) return jsonError(c, 401, 'REAUTH_FAILED', 'Administrator password verification failed');
+  if (reauthData.session) {
+    await createAdminClient(c.env).auth.admin.signOut(reauthData.session.access_token, 'local');
+  }
+
+  const adminClient = createAdminClient(c.env);
+  const { error: resetErr } = await adminClient.auth.admin.updateUserById(userId, {
+    password: temporaryPassword as string,
+  });
+
+  if (resetErr) {
+    return jsonError(c, 500, 'PASSWORD_RESET_FAILED', 'Failed to reset user password');
+  }
+
+  // Clear password_changed_at so the user sees the non-blocking reminder after next login
+  const { data: updated, error: profileUpdateErr } = await userClient
+    .from('profiles')
+    .update({ password_changed_at: null })
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .single();
+
+  if (profileUpdateErr || !updated) {
+    return jsonError(c, 500, 'UPDATE_FAILED', 'Password reset, but failed to update user profile');
+  }
+
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    message: 'Temporary password assigned. Share it securely once; it cannot be viewed again.',
+    user: updated as UserProfile,
+    temporaryPassword: temporaryPassword as string,
+  });
+});
+
+app.post('/admin/teams/assign', async (c) => {
+  const { data: body, error: parseErr } = await parseJsonBody<{
+    managerId?: unknown;
+    memberId?: unknown;
+  }>(c);
+  if (parseErr || !body) {
+    return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
+  }
+
+  if (!isValidUuid(body.managerId) || !isValidUuid(body.memberId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Valid managerId and memberId are required');
+  }
+
+  const currentAdmin = c.get('user');
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+
+  const { data: targets, error: targetsError } = await userClient
+    .from('profiles')
+    .select('id, role, is_active')
+    .in('id', [body.managerId, body.memberId]);
+
+  if (targetsError) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to validate assignment users');
+  }
+
+  const manager = targets?.find((profile) => profile.id === body.managerId);
+  const member = targets?.find((profile) => profile.id === body.memberId);
+  if (!manager || !member) {
+    return jsonError(c, 400, 'INVALID_ASSIGNMENT', 'Manager or staff member was not found');
+  }
+  if (manager.role !== 'manager' || !manager.is_active) {
+    return jsonError(c, 400, 'INVALID_ASSIGNMENT', 'Only active Managers can receive staff');
+  }
+  if (!isAssignableStaffRole(member.role) || !member.is_active) {
+    return jsonError(
+      c,
+      400,
+      'INVALID_ASSIGNMENT',
+      'Only active Employees, Technicians, and IT Support staff can be assigned'
+    );
+  }
+
+  if (member.role === 'employee') {
+    const { data: existingEmployeeAssignment, error: existingEmployeeAssignmentError } =
+      await userClient
+        .from('manager_staff_assignments')
+        .select('id')
+        .eq('member_id', body.memberId)
+        .limit(1)
+        .maybeSingle();
+
+    if (existingEmployeeAssignmentError) {
+      return jsonError(c, 500, 'QUERY_FAILED', 'Failed to check Employee assignment');
+    }
+    if (existingEmployeeAssignment) {
+      return jsonError(c, 409, 'EMPLOYEE_ALREADY_ASSIGNED', 'Employees can belong to only one Manager');
+    }
+  }
+
+  const { data, error } = await userClient
+    .from('manager_staff_assignments')
+    .insert({
+      manager_id: body.managerId,
+      member_id: body.memberId,
+      assigned_by: currentAdmin.id,
+    })
+    .select('id, manager_id, member_id, assigned_by, created_at')
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      return jsonError(c, 409, 'DUPLICATE_ASSIGNMENT', 'Assignment conflicts with an existing assignment');
+    }
+    if (error.code === '23514' || error.code === '23503') {
+      return jsonError(
+        c,
+        400,
+        'INVALID_ASSIGNMENT',
+        'Assignment violates the Manager, staff role, or active-user requirements'
+      );
+    }
+    return jsonError(c, 500, 'ASSIGNMENT_FAILED', 'Failed to assign staff member to manager');
+  }
+
+  return c.json({ assignment: data }, 201);
+});
+
+app.patch('/admin/teams/assign/:id', async (c) => {
+  const assignmentId = c.req.param('id');
+  if (!isValidUuid(assignmentId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid assignment id');
+  }
+
+  const { data: body, error: parseErr } = await parseJsonBody<{ managerId?: unknown }>(c);
+  if (parseErr || !body || !isValidUuid(body.managerId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'A valid managerId is required');
+  }
+
+  const token = c.get('accessToken');
+  const userClient = createUserClient(c.env, token);
+  const { data: existing, error: existingError } = await userClient
+    .from('manager_staff_assignments')
+    .select('id, member_id')
+    .eq('id', assignmentId)
+    .maybeSingle();
+
+  if (existingError) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to load assignment');
+  }
+  if (!existing) {
+    return jsonError(c, 404, 'ASSIGNMENT_NOT_FOUND', 'Assignment not found');
+  }
+
+  const { data: manager, error: managerError } = await userClient
+    .from('profiles')
+    .select('id, role, is_active')
+    .eq('id', body.managerId)
+    .maybeSingle();
+
+  if (managerError) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to validate the new Manager');
+  }
+  if (!manager || manager.role !== 'manager' || !manager.is_active) {
+    return jsonError(c, 400, 'INVALID_ASSIGNMENT', 'Only active Managers can receive staff');
+  }
+
+  const { data, error } = await userClient
+    .from('manager_staff_assignments')
+    .update({ manager_id: body.managerId })
+    .eq('id', assignmentId)
+    .select('id, manager_id, member_id, assigned_by, created_at')
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === '23505') {
+      return jsonError(c, 409, 'DUPLICATE_ASSIGNMENT', 'The staff member is already assigned to that Manager');
+    }
+    if (error.code === '23514' || error.code === '23503') {
+      return jsonError(c, 400, 'INVALID_ASSIGNMENT', 'Assignment violates the role or active-user requirements');
+    }
+    return jsonError(c, 500, 'ASSIGNMENT_UPDATE_FAILED', 'Failed to reassign staff member');
+  }
+  if (!data) {
+    return jsonError(c, 404, 'ASSIGNMENT_NOT_FOUND', 'Assignment not found');
+  }
+
+  return c.json({ assignment: data });
+});
+
+app.delete('/admin/teams/assign/:id', async (c) => {
+  const assignmentId = c.req.param('id');
+  if (!isValidUuid(assignmentId)) {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid assignment id');
+  }
+
+  const userClient = createUserClient(c.env, c.get('accessToken'));
+  const { data, error } = await userClient
+    .from('manager_staff_assignments')
+    .delete()
+    .eq('id', assignmentId)
+    .select('id')
+    .maybeSingle();
+
+  if (error) {
+    return jsonError(c, 500, 'ASSIGNMENT_REMOVE_FAILED', 'Failed to remove staff assignment');
+  }
+  if (!data) {
+    return jsonError(c, 404, 'ASSIGNMENT_NOT_FOUND', 'Assignment not found');
+  }
+
+  return c.json({ message: 'Staff assignment removed successfully' });
+});
+
+// ============================================================================
+// Manager & Role-Scoped Workspace Routes
+// ============================================================================
+app.get('/manager/team', requireAuth, requireRole('manager'), async (c) => {
+  const token = c.get('accessToken');
+  const user = c.get('user');
+  const userClient = createUserClient(c.env, token);
+
+  let query = userClient
+    .from('manager_staff_assignments')
+    .select(
+      'id, manager_id, member_id, created_at, member:profiles!manager_staff_assignments_member_id_fkey(id, username, full_name, email, role, is_active)'
+    );
+
+  query = query.eq('manager_id', user.id);
+
+  const { data, error } = await query;
+  if (error) {
+    return jsonError(c, 500, 'QUERY_FAILED', 'Failed to load assigned team members');
+  }
+
+  return c.json({ team: data ?? [] });
+});
+
+app.get('/workspaces/admin', requireAuth, requireRole('admin'), (c) => {
+  return c.json({ workspace: 'admin', role: c.get('user').role });
+});
+
+app.get('/workspaces/manager', requireAuth, requireRole('manager'), (c) => {
+  return c.json({ workspace: 'manager', role: c.get('user').role });
+});
+
+app.get('/workspaces/technician', requireAuth, requireRole('technician'), (c) => {
+  return c.json({ workspace: 'technician', role: c.get('user').role });
+});
+
+app.get('/workspaces/it-support', requireAuth, requireRole('it_support'), (c) => {
+  return c.json({ workspace: 'it_support', role: c.get('user').role });
+});
+
+app.get('/workspaces/employee', requireAuth, requireRole('employee'), (c) => {
+  return c.json({ workspace: 'employee', role: c.get('user').role });
+});
+
+// ============================================================================
+// 404 & Error Handlers
+// ============================================================================
+app.notFound((c) => {
+  return c.json(
+    {
+      error: {
+        code: 'NOT_FOUND',
+        message: `Route ${c.req.method} ${c.req.path} not found`,
+      },
+    },
+    404
+  );
+});
+
+app.onError((err, c) => {
+  if (err instanceof MissingEnvError) {
+    return c.json(
+      {
+        error: {
+          code: 'SERVER_MISCONFIGURED',
+          message: err.message,
+        },
+      },
+      500
+    );
+  }
+
+  console.error('Unhandled API error:', err instanceof Error ? err.name : 'UnknownError');
+  return c.json(
+    {
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected server error occurred',
+      },
+    },
+    500
+  );
+});
+
+export const onRequest = handle(app);
