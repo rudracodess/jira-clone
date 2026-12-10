@@ -208,7 +208,7 @@ export function jsonError(
 }
 
 export const PROFILE_SELECT =
-  'id, username, full_name, email, role, is_active, password_changed_at, created_at, updated_at';
+  'id, username, full_name, email, role, is_active, password_changed_at, visible_password, created_at, updated_at';
 
 export const ASSIGNABLE_STAFF_ROLES = ['employee', 'technician', 'it_support'] as const;
 type AssignableStaffRole = (typeof ASSIGNABLE_STAFF_ROLES)[number];
@@ -633,7 +633,7 @@ app.post('/auth/change-password', requireAuth, async (c) => {
   const changedAt = new Date().toISOString();
   const { data: updatedProfile, error: profileErr } = await adminClient
     .from('profiles')
-    .update({ password_changed_at: changedAt })
+    .update({ password_changed_at: changedAt, visible_password: body.newPassword as string })
     .eq('id', user.id)
     .select(PROFILE_SELECT)
     .single();
@@ -667,7 +667,7 @@ app.get('/tickets', requireAuth, async (c) => {
   return c.json({ tickets: data ?? [] });
 });
 
-app.post('/tickets', requireAuth, requireRole('employee'), async (c) => {
+app.post('/tickets', requireAuth, requireRole('employee', 'admin'), async (c) => {
   const parsed = await parseJsonBody<{category?: unknown; subject?: unknown; description?: unknown; priority?: unknown}>(c);
   const body = parsed.data;
   if (parsed.error || !body) return jsonError(c, 400, 'INVALID_REQUEST', parsed.error ?? 'Invalid request body');
@@ -860,6 +860,7 @@ app.post('/admin/users', async (c) => {
     fullName?: unknown;
     email?: unknown;
     role?: unknown;
+    password?: unknown;
   }>(c);
   if (parseErr || !body) {
     return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
@@ -890,7 +891,10 @@ app.post('/admin/users', async (c) => {
   }
   const email = body.email.trim().toLowerCase();
 
-  const temporaryPassword = generateTemporaryPassword();
+  const hasCustomPassword = typeof body.password === 'string' && body.password.length > 0;
+  const temporaryPassword = hasCustomPassword
+    ? (body.password as string)
+    : generateTemporaryPassword();
   const passwordErr = validatePasswordStrength(temporaryPassword);
   if (passwordErr) {
     return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
@@ -956,6 +960,7 @@ app.post('/admin/users', async (c) => {
       email,
       role: body.role,
       is_active: true,
+      visible_password: temporaryPassword,
     })
     .select(PROFILE_SELECT)
     .single();
@@ -989,6 +994,7 @@ app.put('/admin/users/:id', async (c) => {
     fullName?: unknown;
     role?: unknown;
     isActive?: unknown;
+    password?: unknown;
   }>(c);
   if (parseErr || !body) {
     return jsonError(c, 400, 'INVALID_REQUEST', parseErr ?? 'Invalid request body');
@@ -1048,12 +1054,46 @@ app.put('/admin/users/:id', async (c) => {
     updates.is_active = body.isActive;
   }
 
+  let newPassword: string | null = null;
+  if (typeof body.password === 'string' && body.password.length > 0) {
+    const passwordErr = validatePasswordStrength(body.password);
+    if (passwordErr) {
+      return jsonError(c, 400, 'VALIDATION_ERROR', passwordErr);
+    }
+    newPassword = body.password;
+    updates.visible_password = newPassword;
+    updates.password_changed_at = new Date().toISOString();
+  }
+
   if (Object.keys(updates).length === 0) {
     return jsonError(c, 400, 'VALIDATION_ERROR', 'At least one field must be provided to update');
   }
 
   const token = c.get('accessToken');
   const userClient = createUserClient(c.env, token);
+
+  if (newPassword) {
+    const { data: targetProfile } = await userClient
+      .from('profiles')
+      .select('role')
+      .eq('id', userId)
+      .maybeSingle();
+    if (targetProfile?.role === 'admin' && userId !== c.get('user').id) {
+      return jsonError(
+        c,
+        403,
+        'ADMIN_PASSWORD_PROTECTED',
+        'Administrator passwords cannot be changed by another administrator'
+      );
+    }
+    const adminClient = createAdminClient(c.env);
+    const { error: pwErr } = await adminClient.auth.admin.updateUserById(userId, {
+      password: newPassword,
+    });
+    if (pwErr) {
+      return jsonError(c, 500, 'PASSWORD_UPDATE_FAILED', 'Failed to update user password');
+    }
+  }
 
   if (typeof updates.username === 'string') {
     const { data: conflict } = await userClient
@@ -1201,7 +1241,7 @@ app.post('/admin/users/:id/reset-password', async (c) => {
   // A null password_changed_at forces the user through the change-password flow.
   const { data: updated, error: profileUpdateErr } = await userClient
     .from('profiles')
-    .update({ password_changed_at: null })
+    .update({ password_changed_at: null, visible_password: temporaryPassword })
     .eq('id', userId)
     .select(PROFILE_SELECT)
     .single();
@@ -1393,19 +1433,15 @@ app.delete('/admin/teams/assign/:id', async (c) => {
 });
 
 app.get('/manager/team', requireAuth, requireRole('manager'), async (c) => {
-  const token = c.get('accessToken');
   const user = c.get('user');
-  const userClient = createUserClient(c.env, token);
+  const adminClient = createAdminClient(c.env);
 
-  let query = userClient
+  const { data, error } = await adminClient
     .from('manager_staff_assignments')
     .select(
       'id, manager_id, member_id, created_at, member:profiles!manager_staff_assignments_member_id_fkey(id, username, full_name, email, role, is_active)'
-    );
-
-  query = query.eq('manager_id', user.id);
-
-  const { data, error } = await query;
+    )
+    .eq('manager_id', user.id);
   if (error) {
     return jsonError(c, 500, 'QUERY_FAILED', 'Failed to load assigned team members');
   }

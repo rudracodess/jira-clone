@@ -40,7 +40,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
 
   const staff = user.role === 'technician' || user.role === 'it_support';
   const title = view === 'raise-complaint'
-    ? 'Raise a complaint'
+    ? 'Create a ticket'
     : view === 'queue'
       ? `${user.role === 'technician' ? 'Hardware' : 'Software'} queue`
       : user.role === 'employee'
@@ -95,7 +95,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
       await apiRequest('/api/tickets', {
         method: 'POST', token, body: { subject, description, category, priority },
       });
-      toast.success('Complaint submitted');
+      toast.success('Ticket created');
       setSubject('');
       setDescription('');
       await load();
@@ -153,7 +153,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
       </div>
 
       {isForm && <Card>
-        <CardHeader><h3 className="text-sm font-semibold">Complaint details</h3></CardHeader>
+        <CardHeader><h3 className="text-sm font-semibold">Ticket details</h3></CardHeader>
         <CardBody><form className="grid gap-3 md:grid-cols-2" onSubmit={(e) => void create(e)}>
           <label className="text-xs font-medium text-slate-700">Category
             <select value={category} onChange={(e) => setCategory(e.target.value as 'hardware' | 'software')} className="mt-1 block w-full rounded-lg border px-3 py-2">
@@ -172,7 +172,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
             <textarea required minLength={10} maxLength={10000} rows={4} value={description} onChange={(e) => setDescription(e.target.value)} className="mt-1 block w-full rounded-lg border px-3 py-2" />
           </label>
           <button disabled={busy} className="inline-flex w-fit items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
-            <TicketPlus className="h-4 w-4" /> Submit complaint
+            <TicketPlus className="h-4 w-4" /> Create ticket
           </button>
         </form></CardBody>
       </Card>}

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   BarChart3,
   FolderKanban,
@@ -8,10 +8,12 @@ import {
   LogOut,
   Menu,
   Monitor,
+  Moon,
   Network,
   PlusCircle,
   Settings,
   ShieldCheck,
+  Sun,
   Ticket,
   Users,
   Wrench,
@@ -53,6 +55,15 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [isDark, setIsDark] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('servicedesk-theme') === 'dark';
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    localStorage.setItem('servicedesk-theme', isDark ? 'dark' : 'light');
+  }, [isDark]);
   const navItems = ROLE_NAVIGATION[user.role];
   const activeItem =
     activeNavId === 'change-password'
@@ -165,6 +176,14 @@ export function AppShell({
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
             <span className="truncate">{user.full_name}</span>
           </div>
+          <button
+            type="button"
+            onClick={() => setIsDark((prev) => !prev)}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 hover:text-white"
+          >
+            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
+          </button>
           {onLogout && (
             <button
               type="button"

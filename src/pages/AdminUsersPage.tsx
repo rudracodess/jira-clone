@@ -64,6 +64,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
     fullName: '',
     email: '',
     role: 'employee' as UserRole,
+    password: '',
   });
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -75,6 +76,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
     fullName: '',
     role: 'employee' as UserRole,
     isActive: true,
+    password: '',
   });
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -108,16 +110,25 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
   }, [loadUsers]);
 
   const filteredUsers = useMemo(() => {
+    const ROLE_ORDER: Record<UserRole, number> = {
+      admin: 0,
+      manager: 1,
+      it_support: 2,
+      technician: 3,
+      employee: 4,
+    };
     const q = search.trim().toLowerCase();
-    return users.filter((u) => {
-      if (roleFilter !== 'all' && u.role !== roleFilter) return false;
-      if (!q) return true;
-      return (
-        u.username.toLowerCase().includes(q) ||
-        u.full_name.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q)
-      );
-    });
+    return users
+      .filter((u) => {
+        if (roleFilter !== 'all' && u.role !== roleFilter) return false;
+        if (!q) return true;
+        return (
+          u.username.toLowerCase().includes(q) ||
+          u.full_name.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
   }, [users, search, roleFilter]);
 
   const handleCopySecret = async () => {
@@ -147,24 +158,20 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
             fullName: createForm.fullName.trim(),
             email: createForm.email.trim().toLowerCase(),
             role: createForm.role,
+            ...(createForm.password ? { password: createForm.password } : {}),
           },
         }
       );
 
       setUsers((prev) => [res.user, ...prev]);
       invalidateAdminSummary();
-      setOneTimeSecret({
-        username: res.user.username,
-        fullName: res.user.full_name,
-        temporaryPassword: res.temporaryPassword,
-        action: 'created',
-      });
       setCreateOpen(false);
       setCreateForm({
         username: '',
         fullName: '',
         email: '',
         role: 'employee',
+        password: '',
       });
       toast.success(`User @${res.user.username} created`);
     } catch (err) {
@@ -181,6 +188,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
       fullName: target.full_name,
       role: target.role,
       isActive: target.is_active,
+      password: '',
     });
     setEditError(null);
   };
@@ -201,6 +209,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
             fullName: editForm.fullName.trim(),
             role: editForm.role,
             isActive: editForm.isActive,
+            ...(editForm.password ? { password: editForm.password } : {}),
           },
         }
       );
@@ -449,12 +458,12 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                           )}
                         </td>
                         <td className="px-4 py-3">
-                          {u.password_changed_at ? (
-                            <span className="text-emerald-700">
-                              Updated {format(new Date(u.password_changed_at), 'PP')}
-                            </span>
+                          {u.visible_password ? (
+                            <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-800">
+                              {u.visible_password}
+                            </code>
                           ) : (
-                            <span className="text-amber-700">Initial / Reset</span>
+                            <span className="text-slate-400">—</span>
                           )}
                         </td>
                         <td className="px-4 py-3 text-slate-500">
@@ -607,7 +616,22 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                   ))}
                 </select>
               </div>
-              <p className="text-xs text-slate-500">A secure temporary password will be generated and shown once after the account is created.</p>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Password <span className="font-normal text-slate-400">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  autoComplete="new-password"
+                  value={createForm.password}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, password: e.target.value }))}
+                  placeholder="Leave blank to auto-generate"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+              <p className="text-xs text-slate-500">
+                Enter a password (min 8 chars with upper, lower, number, symbol) or leave blank to auto-generate one.
+              </p>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -695,6 +719,23 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                   ))}
                 </select>
               </div>
+              {editingUser.role !== 'admin' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    New Password <span className="font-normal text-slate-400">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="new-password"
+                    value={editForm.password}
+                    onChange={(e) =>
+                      setEditForm((f) => ({ ...f, password: e.target.value }))
+                    }
+                    placeholder="Leave blank to keep current password"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+              )}
               <div className="flex items-center gap-2 pt-1">
                 <input
                   id="edit-active"

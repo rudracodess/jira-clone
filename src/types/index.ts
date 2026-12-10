@@ -19,6 +19,7 @@ export interface UserProfile {
   role: UserRole;
   is_active: boolean;
   password_changed_at: string | null;
+  visible_password?: string | null;
   created_at: string;
   updated_at: string;
 }

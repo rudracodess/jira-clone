@@ -61,8 +61,8 @@ function AppContent() {
       <Suspense fallback={<PageLoading />}>
       {mustChangePassword || activeNavId === 'change-password' ? (
         <ChangePasswordPage />
-      ) : ['complaints','my-tickets','hardware-queue','software-queue','raise-complaint','my-complaints'].includes(activeNavId) ? (
-        <TicketWorkspacePage user={user} token={accessToken} view={activeNavId === 'hardware-queue' || activeNavId === 'software-queue' ? 'queue' : activeNavId === 'my-tickets' ? 'my-tickets' : activeNavId} />
+      ) : ['complaints','my-tickets','hardware-queue','software-queue','raise-complaint','raise-ticket','my-complaints'].includes(activeNavId) ? (
+        <TicketWorkspacePage user={user} token={accessToken} view={activeNavId === 'raise-ticket' ? 'raise-complaint' : activeNavId === 'hardware-queue' || activeNavId === 'software-queue' ? 'queue' : activeNavId === 'my-tickets' ? 'my-tickets' : activeNavId} />
       ) : user.role === 'admin' && activeNavId === 'dashboard' ? (
         <AdminDashboardPage accessToken={accessToken} />
       ) : user.role === 'admin' && activeNavId === 'users' ? (

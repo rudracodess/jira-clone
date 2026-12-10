@@ -9,7 +9,7 @@ export const ROLE_LABELS: Record<UserRole, string> = {
 };
 
 export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
-  admin: 'Full system access, user provisioning, and team assignment',
+  admin: 'Full system access, user provisioning, team assignment, and ticket creation',
   manager: 'Read-only monitoring of assigned technicians and IT support staff',
   technician: 'Hardware complaint queue, claiming, resolution, and history',
   it_support: 'Software complaint queue, claiming, resolution, and history',
@@ -29,6 +29,12 @@ export const ROLE_NAVIGATION: Record<UserRole, NavItem[]> = {
       label: 'Complaints',
       iconName: 'ticket',
       description: 'All hardware, software, and review-flagged tickets across the organization.',
+    },
+    {
+      id: 'raise-ticket',
+      label: 'Create Ticket',
+      iconName: 'plus-circle',
+      description: 'Submit a new hardware or software ticket for yourself.',
     },
     {
       id: 'users',
