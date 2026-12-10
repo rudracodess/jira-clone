@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { LogIn, ShieldCheck, User } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { Card, CardBody, CardHeader } from '@/components/ui/Card';
-import { PasswordInput } from '@/components/ui/PasswordInput';
-import { useAuth } from '@/context/AuthContext';
+import { Card, CardBody, CardHeader } from '@/components/ui/card';
+import { PasswordInput } from '@/components/ui/passwordInput';
+import { useAuth } from '@/context/authContext';
 export function LoginPage() {
   const { login, authError } = useAuth();
   const [username, setUsername] = useState('');

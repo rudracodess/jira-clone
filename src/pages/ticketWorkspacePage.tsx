@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { MessageSquare, RefreshCw, Send, TicketPlus } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { Badge } from '@/components/ui/Badge';
-import { Card, CardBody, CardHeader } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardBody, CardHeader } from '@/components/ui/card';
+import { EmptyState } from '@/components/ui/emptyState';
 import { apiRequest } from '@/lib/api';
 import type { UserProfile } from '@/types';
 

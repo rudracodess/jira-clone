@@ -1,10 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { CheckCircle2, KeyRound } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { Badge } from '@/components/ui/Badge';
-import { Card, CardBody, CardHeader } from '@/components/ui/Card';
-import { PasswordInput } from '@/components/ui/PasswordInput';
-import { useAuth } from '@/context/AuthContext';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardBody, CardHeader } from '@/components/ui/card';
+import { PasswordInput } from '@/components/ui/passwordInput';
+import { useAuth } from '@/context/authContext';
 
 export function ChangePasswordPage() {
   const { user, changePassword } = useAuth();

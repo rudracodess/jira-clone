@@ -22,7 +22,7 @@ import {
 import { ROLE_LABELS, ROLE_NAVIGATION } from '@/config/navigation';
 import { cn } from '@/lib/utils';
 import type { NavItem, UserProfile } from '@/types';
-import { Badge } from '@/components/ui/Badge';
+import { Badge } from '@/components/ui/badge';
 
 const ICON_MAP: Record<NavItem['iconName'], typeof LayoutDashboard> = {
   'layout-dashboard': LayoutDashboard,

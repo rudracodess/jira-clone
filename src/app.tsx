@@ -1,17 +1,17 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Toaster } from 'react-hot-toast';
-import { AppShell } from '@/components/layout/AppShell';
+import { AppShell } from '@/components/layout/appShell';
 import { ROLE_NAVIGATION } from '@/config/navigation';
-import { AuthProvider, useAuth } from '@/context/AuthContext';
-import { LoginPage } from '@/pages/LoginPage';
+import { AuthProvider, useAuth } from '@/context/authContext';
+import { LoginPage } from '@/pages/loginPage';
 
-const ChangePasswordPage = lazy(() => import('@/pages/ChangePasswordPage').then((m) => ({ default: m.ChangePasswordPage })));
-const AdminUsersPage = lazy(() => import('@/pages/AdminUsersPage').then((m) => ({ default: m.AdminUsersPage })));
-const AdminDashboardPage = lazy(() => import('@/pages/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage })));
-const AdminTeamsPage = lazy(() => import('@/pages/AdminTeamsPage').then((m) => ({ default: m.AdminTeamsPage })));
-const AdminReportsPage = lazy(() => import('@/pages/AdminReportsPage').then((m) => ({ default: m.AdminReportsPage })));
-const ManagerWorkspacePage = lazy(() => import('@/pages/ManagerWorkspacePage').then((m) => ({ default: m.ManagerWorkspacePage })));
-const TicketWorkspacePage = lazy(() => import('@/pages/TicketWorkspacePage').then((m) => ({ default: m.TicketWorkspacePage })));
+const ChangePasswordPage = lazy(() => import('@/pages/changePasswordPage').then((m) => ({ default: m.ChangePasswordPage })));
+const AdminUsersPage = lazy(() => import('@/pages/adminUsersPage').then((m) => ({ default: m.AdminUsersPage })));
+const AdminDashboardPage = lazy(() => import('@/pages/adminDashboardPage').then((m) => ({ default: m.AdminDashboardPage })));
+const AdminTeamsPage = lazy(() => import('@/pages/adminTeamsPage').then((m) => ({ default: m.AdminTeamsPage })));
+const AdminReportsPage = lazy(() => import('@/pages/adminReportsPage').then((m) => ({ default: m.AdminReportsPage })));
+const ManagerWorkspacePage = lazy(() => import('@/pages/managerWorkspacePage').then((m) => ({ default: m.ManagerWorkspacePage })));
+const TicketWorkspacePage = lazy(() => import('@/pages/ticketWorkspacePage').then((m) => ({ default: m.TicketWorkspacePage })));
 
 function AppContent() {
   const { user, accessToken, loading: authLoading, logout } = useAuth();
