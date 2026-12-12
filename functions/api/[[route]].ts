@@ -855,7 +855,7 @@ app.patch('/tickets/:id/status', requireAuth, async (c) => {
     p_status: String(status),
     p_remark: remark || null,
   });
-  if (error || !data) return jsonError(c, 403, 'STATUS_UPDATE_FAILED', 'Unable to update ticket status');
+  if (error || !data) return jsonError(c, 403, 'STATUS_UPDATE_FAILED', `Unable to update ticket status: ${error?.message ?? 'unknown error'}`);
   return c.json({ ticket: data });
 });
 

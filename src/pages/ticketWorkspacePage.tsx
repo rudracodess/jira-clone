@@ -242,6 +242,9 @@ interface TicketCardProps {
   onAdminUpdate: (body: unknown) => void;
 }
 
+const formatLabel = (value: string) =>
+  value.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+
 function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelect, onAction, onAdminUpdate }: TicketCardProps) {
   const updateStatus = (status: string, remark?: string) =>
     onAction(`/api/tickets/${ticket.id}/status`, 'PATCH', { status, remark });
@@ -250,15 +253,15 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
   return <div className={`w-full rounded-xl border bg-white p-4 text-left hover:border-blue-300 ${selected ? 'border-blue-500 ring-2 ring-blue-100' : 'border-slate-200'}`}>
     <button type="button" onClick={onSelect} className="w-full text-left">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <span className="text-xs font-semibold text-slate-500">#{ticket.ticket_number} · {ticket.category}</span>
+      <span className="text-xs font-semibold text-slate-500">#{ticket.ticket_number} · {formatLabel(ticket.category)}</span>
       <span className="flex flex-wrap gap-1.5">
         {ticket.ai_issue_type && (
           <Badge tone={ticket.ai_issue_type === 'hardware' ? 'amber' : 'blue'}>
-            {`AI: ${ticket.ai_issue_type}`}
+            {ticket.ai_issue_type === 'hardware' ? 'Hardware' : 'Software'}
           </Badge>
         )}
-        <Badge tone={ticket.status === 'resolved' || ticket.status === 'closed' ? 'emerald' : ticket.status === 'in_progress' ? 'blue' : 'amber'}>{ticket.status.replace('_', ' ')}</Badge>
-        <Badge tone={ticket.priority === 'critical' || ticket.priority === 'high' ? 'rose' : 'neutral'}>{ticket.priority}</Badge>
+        <Badge tone={ticket.status === 'resolved' || ticket.status === 'closed' ? 'emerald' : ticket.status === 'in_progress' ? 'blue' : 'amber'}>{formatLabel(ticket.status)}</Badge>
+        <Badge tone={ticket.priority === 'critical' || ticket.priority === 'high' ? 'rose' : 'neutral'}>{formatLabel(ticket.priority)}</Badge>
       </span>
     </div>
     <h3 className="mt-2 text-sm font-semibold text-slate-900">{ticket.subject}</h3>
@@ -300,7 +303,7 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
             </div>
           )}
         </div>
-        {ticket.ai_status === 'pending' && <p className="mt-1 text-slate-500">Analyzing issue with Gemini...</p>}
+        {ticket.ai_status === 'pending' && <p className="mt-1 text-slate-500">Analyzing issue...</p>}
         {ticket.ai_status === 'failed' && <p className="mt-1 text-rose-600">AI analysis unavailable.</p>}
         {user.role !== 'employee' && ticket.ai_problem_summary && (
           <p className="mt-1.5 text-slate-700">{ticket.ai_problem_summary}</p>
@@ -330,10 +333,10 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
           <option value="">Unassigned</option>{relevantStaff.map((person) => <option key={person.id} value={person.id}>{person.full_name}</option>)}
         </select>
         <select aria-label="Complaint priority" value={ticket.priority} onChange={(e) => onAdminUpdate({ priority: e.target.value })} className="rounded-md border px-2 py-1.5 text-xs">
-          {['low', 'medium', 'high', 'critical'].map((value) => <option key={value}>{value}</option>)}
+          {['low', 'medium', 'high', 'critical'].map((value) => <option key={value} value={value}>{formatLabel(value)}</option>)}
         </select>
         <select aria-label="Complaint status" value={ticket.status} onChange={(e) => onAdminUpdate({ status: e.target.value })} className="rounded-md border px-2 py-1.5 text-xs">
-          {['open', 'in_progress', 'resolved', 'closed'].map((value) => <option key={value} value={value}>{value.replace('_', ' ')}</option>)}
+          {['open', 'in_progress', 'resolved', 'closed'].map((value) => <option key={value} value={value}>{formatLabel(value)}</option>)}
         </select>
       </div>}
     </div>
