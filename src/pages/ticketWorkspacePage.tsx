@@ -18,6 +18,11 @@ type Ticket = {
   status: string;
   assigned_to: string | null;
   created_at: string;
+  ai_issue_type?: 'software' | 'hardware' | null;
+  ai_problem_summary?: string | null;
+  ai_suggested_solution?: string[] | null;
+  ai_status?: 'pending' | 'completed' | 'failed';
+  ai_overridden_by?: string | null;
 };
 
 type Activity = { id: string; kind: string; body: string; created_at: string };
@@ -32,8 +37,6 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
   const [error, setError] = useState('');
   const [subject, setSubject] = useState('');
   const [description, setDescription] = useState('');
-  const [category, setCategory] = useState<'hardware' | 'software'>('hardware');
-  const [priority, setPriority] = useState('medium');
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
   const [staffOptions, setStaffOptions] = useState<Staff[]>([]);
@@ -92,13 +95,19 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
     event.preventDefault();
     setBusy(true);
     try {
-      await apiRequest('/api/tickets', {
-        method: 'POST', token, body: { subject, description, category, priority },
+      const res = await apiRequest<{ ticket: Ticket }>('/api/tickets', {
+        method: 'POST', token, body: { subject, description },
       });
       toast.success('Ticket created');
       setSubject('');
       setDescription('');
       await load();
+      // Run Gemini AI triage in the background after saving
+      if (res?.ticket?.id) {
+        apiRequest(`/api/tickets/${res.ticket.id}/analyze`, { method: 'POST', token })
+          .then(() => load())
+          .catch(() => load());
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not submit complaint');
     } finally {
@@ -155,16 +164,6 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
       {isForm && <Card>
         <CardHeader><h3 className="text-sm font-semibold">Ticket details</h3></CardHeader>
         <CardBody><form className="grid gap-3 md:grid-cols-2" onSubmit={(e) => void create(e)}>
-          <label className="text-xs font-medium text-slate-700">Category
-            <select value={category} onChange={(e) => setCategory(e.target.value as 'hardware' | 'software')} className="mt-1 block w-full rounded-lg border px-3 py-2">
-              <option value="hardware">Hardware</option><option value="software">Software</option>
-            </select>
-          </label>
-          <label className="text-xs font-medium text-slate-700">Priority
-            <select value={priority} onChange={(e) => setPriority(e.target.value)} className="mt-1 block w-full rounded-lg border px-3 py-2">
-              {['low', 'medium', 'high', 'critical'].map((value) => <option key={value}>{value}</option>)}
-            </select>
-          </label>
           <label className="text-xs font-medium text-slate-700 md:col-span-2">Subject
             <input required minLength={4} maxLength={160} value={subject} onChange={(e) => setSubject(e.target.value)} className="mt-1 block w-full rounded-lg border px-3 py-2" />
           </label>
@@ -252,7 +251,12 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
     <button type="button" onClick={onSelect} className="w-full text-left">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="text-xs font-semibold text-slate-500">#{ticket.ticket_number} · {ticket.category}</span>
-      <span className="flex gap-2">
+      <span className="flex flex-wrap gap-1.5">
+        {ticket.ai_issue_type && (
+          <Badge tone={ticket.ai_issue_type === 'hardware' ? 'amber' : 'blue'}>
+            {`AI: ${ticket.ai_issue_type}`}
+          </Badge>
+        )}
         <Badge tone={ticket.status === 'resolved' || ticket.status === 'closed' ? 'emerald' : ticket.status === 'in_progress' ? 'blue' : 'amber'}>{ticket.status.replace('_', ' ')}</Badge>
         <Badge tone={ticket.priority === 'critical' || ticket.priority === 'high' ? 'rose' : 'neutral'}>{ticket.priority}</Badge>
       </span>
@@ -261,6 +265,58 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
     <p className="mt-1 line-clamp-2 text-xs text-slate-600">{ticket.description}</p>
     <p className="mt-2 text-[11px] text-slate-400">{new Date(ticket.created_at).toLocaleString()}</p>
     </button>
+    {(ticket.ai_status === 'pending' || ticket.ai_status === 'failed' || ticket.ai_problem_summary || (ticket.ai_suggested_solution && ticket.ai_suggested_solution.length > 0)) && (
+      <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold text-slate-700">AI Triage</span>
+          {['it_support', 'technician', 'admin'].includes(user.role) && (
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Override AI classification"
+                value={ticket.ai_issue_type ?? ''}
+                disabled={busy}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'software' || val === 'hardware') {
+                    onAction(`/api/tickets/${ticket.id}/ai-type`, 'PATCH', { ai_issue_type: val });
+                  }
+                }}
+                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px]"
+              >
+                <option value="">AI Type...</option>
+                <option value="software">Software</option>
+                <option value="hardware">Hardware</option>
+              </select>
+              {ticket.ai_status !== 'completed' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAction(`/api/tickets/${ticket.id}/analyze`, 'POST')}
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  Retry AI
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        {ticket.ai_status === 'pending' && <p className="mt-1 text-slate-500">Analyzing issue with Gemini...</p>}
+        {ticket.ai_status === 'failed' && <p className="mt-1 text-rose-600">AI analysis unavailable.</p>}
+        {user.role !== 'employee' && ticket.ai_problem_summary && (
+          <p className="mt-1.5 text-slate-700">{ticket.ai_problem_summary}</p>
+        )}
+        {ticket.ai_suggested_solution && ticket.ai_suggested_solution.length > 0 && (
+          <div className="mt-2">
+            <p className="font-medium text-slate-700">Suggested Solution:</p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-600">
+              {ticket.ai_suggested_solution.map((step, idx) => (
+                <li key={idx}>{step}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    )}
     <div className="mt-3 flex flex-wrap gap-2">
       {staff && !ticket.assigned_to && <button onClick={() => onAction(`/api/tickets/${ticket.id}/claim`, 'POST')} disabled={busy} className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white">Claim ticket</button>}
       {staff && ticket.assigned_to === user.id && !['resolved', 'closed'].includes(ticket.status) && <>

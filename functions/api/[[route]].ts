@@ -13,6 +13,7 @@ export interface Env {
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
+  GEMINI_API_KEY?: string;
 }
 
 export interface UserProfile {
@@ -656,7 +657,7 @@ app.post('/auth/change-password', requireAuth, async (c) => {
 app.get('/tickets', requireAuth, async (c) => {
   const user = c.get('user');
   const client = createUserClient(c.env, c.get('accessToken'));
-  let query = client.from('tickets').select('id,ticket_number,requester_id,category,subject,description,priority,status,assigned_to,created_at,updated_at,resolved_at').order('updated_at', { ascending: false });
+  let query = client.from('tickets').select('id,ticket_number,requester_id,category,subject,description,priority,status,assigned_to,created_at,updated_at,resolved_at,ai_issue_type,ai_problem_summary,ai_suggested_solution,ai_status,ai_overridden_by,ai_analyzed_at').order('updated_at', { ascending: false });
   const view = c.req.query('view');
   if (view === 'mine' && user.role === 'employee') query = query.eq('requester_id', user.id);
   if (view === 'assigned' && (user.role === 'technician' || user.role === 'it_support')) query = query.eq('assigned_to', user.id);
@@ -671,15 +672,142 @@ app.post('/tickets', requireAuth, requireRole('employee', 'admin'), async (c) =>
   const parsed = await parseJsonBody<{category?: unknown; subject?: unknown; description?: unknown; priority?: unknown}>(c);
   const body = parsed.data;
   if (parsed.error || !body) return jsonError(c, 400, 'INVALID_REQUEST', parsed.error ?? 'Invalid request body');
-  if (!['hardware','software'].includes(String(body.category))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Choose Hardware or Software');
+  const category = ['hardware', 'software'].includes(String(body.category))
+    ? String(body.category)
+    : 'software';
   const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
   const description = typeof body.description === 'string' ? body.description.trim() : '';
   if (subject.length < 4 || subject.length > 160 || description.length < 10 || description.length > 10000) return jsonError(c, 400, 'VALIDATION_ERROR', 'Subject must be 4–160 characters and details 10–10,000 characters');
   const priority = ['low','medium','high','critical'].includes(String(body.priority)) ? body.priority : 'medium';
   const client = createUserClient(c.env, c.get('accessToken'));
-  const { data: ticket, error } = await client.from('tickets').insert({ requester_id: c.get('user').id, category: body.category, subject, description, priority }).select('*').single();
+  const { data: ticket, error } = await client.from('tickets').insert({ requester_id: c.get('user').id, category, subject, description, priority }).select('*').single();
   if (error || !ticket) return jsonError(c, 500, 'TICKET_CREATE_FAILED', 'Unable to create complaint');
   return c.json({ ticket }, 201);
+});
+
+app.post('/tickets/:id/analyze', requireAuth, async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUuid(id)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const serviceClient = createAdminClient(c.env);
+  if (!serviceClient) return jsonError(c, 500, 'CONFIG_ERROR', 'Service role client unavailable');
+
+  const { data: ticket, error: fetchError } = await serviceClient
+    .from('tickets')
+    .select('id,subject,description')
+    .eq('id', id)
+    .maybeSingle();
+  if (fetchError || !ticket) return jsonError(c, 404, 'NOT_FOUND', 'Ticket not found');
+
+  const apiKey = c.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    await serviceClient.from('tickets').update({ ai_status: 'failed' }).eq('id', id);
+    return jsonError(c, 500, 'GEMINI_NOT_CONFIGURED', 'GEMINI_API_KEY is not configured');
+  }
+
+  const prompt = `Analyze this IT support ticket and classify it strictly as "software" or "hardware", and determine its priority.
+Subject: ${ticket.subject}
+Description: ${ticket.description}
+
+Return JSON with:
+- "issue_type": "software" or "hardware"
+- "priority": "low", "medium", "high", or "critical"
+- "problem_summary": 1-2 very concise sentences explaining the core problem and why it is software or hardware.
+- "suggested_solution": array of 2-4 concise, actionable troubleshooting steps.`;
+
+  try {
+    const geminiRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+          },
+        }),
+      }
+    );
+
+    if (!geminiRes.ok) {
+      const errBody = await geminiRes.text();
+      await serviceClient.from('tickets').update({ ai_status: 'failed' }).eq('id', id);
+      return jsonError(c, 502, 'GEMINI_REQUEST_FAILED', `Gemini API error (${geminiRes.status}): ${errBody.slice(0, 200)}`);
+    }
+
+    const geminiJson = (await geminiRes.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawText = geminiJson.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    const parsed = JSON.parse(rawText) as {
+      issue_type?: string;
+      priority?: string;
+      problem_summary?: string;
+      suggested_solution?: unknown;
+    };
+
+    const issueType = parsed.issue_type === 'hardware' ? 'hardware' : 'software';
+    const aiPriority = ['low', 'medium', 'high', 'critical'].includes(String(parsed.priority))
+      ? String(parsed.priority)
+      : 'medium';
+    const problemSummary =
+      typeof parsed.problem_summary === 'string' && parsed.problem_summary.trim()
+        ? parsed.problem_summary.trim()
+        : 'Unable to summarize issue.';
+    const suggestedSolution = Array.isArray(parsed.suggested_solution)
+      ? parsed.suggested_solution.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+
+    const { data: updated, error: updateError } = await serviceClient
+      .from('tickets')
+      .update({
+        category: issueType,
+        priority: aiPriority,
+        ai_issue_type: issueType,
+        ai_problem_summary: problemSummary,
+        ai_suggested_solution: suggestedSolution,
+        ai_status: 'completed',
+        ai_analyzed_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (updateError || !updated) {
+      return jsonError(c, 500, 'TICKET_UPDATE_FAILED', `Unable to save AI analysis: ${updateError?.message ?? 'unknown error'}`);
+    }
+    return c.json({ ticket: updated });
+  } catch {
+    await serviceClient.from('tickets').update({ ai_status: 'failed' }).eq('id', id);
+    return jsonError(c, 500, 'GEMINI_PARSE_FAILED', 'Unable to process AI analysis');
+  }
+});
+
+app.patch('/tickets/:id/ai-type', requireAuth, requireRole('it_support', 'technician', 'admin'), async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUuid(id)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const parsed = await parseJsonBody<{ ai_issue_type?: unknown }>(c);
+  const issueType = parsed.data?.ai_issue_type;
+  if (issueType !== 'software' && issueType !== 'hardware') {
+    return jsonError(c, 400, 'VALIDATION_ERROR', 'ai_issue_type must be software or hardware');
+  }
+  const serviceClient = createAdminClient(c.env);
+  if (!serviceClient) return jsonError(c, 500, 'CONFIG_ERROR', 'Service role client unavailable');
+
+  const { data: updated, error } = await serviceClient
+    .from('tickets')
+    .update({
+      category: issueType,
+      ai_issue_type: issueType,
+      ai_overridden_by: c.get('user').id,
+    })
+    .eq('id', id)
+    .select('*')
+    .single();
+
+  if (error || !updated) return jsonError(c, 500, 'TICKET_UPDATE_FAILED', 'Unable to update AI classification');
+  return c.json({ ticket: updated });
 });
 
 app.get('/tickets/:id/activity', requireAuth, async (c) => {
