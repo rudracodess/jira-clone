@@ -61,9 +61,14 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
   const candidates = useMemo(() => {
     if (!data || !selectedTeam) return [];
     const alreadyOnSelectedTeam = new Set(selectedTeam.assignments.map((item) => item.member_id));
+    const storedRole = localStorage.getItem(`manager_managed_role_${selectedTeam.manager.id}`);
+    const teamRole =
+      selectedTeam.assignments[0]?.member.role ??
+      (storedRole === 'it_support' || storedRole === 'technician' ? storedRole : undefined);
 
     return data.assignableStaff.filter((staff) => {
       if (alreadyOnSelectedTeam.has(staff.id)) return false;
+      if (teamRole && staff.role !== teamRole) return false;
       return STAFF_ROLES.includes(staff.role);
     });
   }, [data, selectedTeam]);
@@ -258,7 +263,19 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
                         <div className="flex flex-wrap items-center gap-2">
                           <select value={targetId} onChange={(event) => setReassignTargets((current) => ({ ...current, [id]: event.target.value }))} disabled={saving || !member.is_active || targetManagers.length === 0} className="min-w-44 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs disabled:bg-slate-50">
                             <option value="">Move to Manager…</option>
-                            {targetManagers.map((candidateTeam) => <option key={candidateTeam.manager.id} value={candidateTeam.manager.id}>{candidateTeam.manager.full_name}</option>)}
+                            {targetManagers
+                              .filter((candidateTeam) => {
+                                const stored = localStorage.getItem(
+                                  `manager_managed_role_${candidateTeam.manager.id}`
+                                );
+                                const targetRole =
+                                  candidateTeam.assignments[0]?.member.role ??
+                                  (stored === 'it_support' || stored === 'technician'
+                                    ? stored
+                                    : undefined);
+                                return !targetRole || targetRole === member.role;
+                              })
+                              .map((candidateTeam) => <option key={candidateTeam.manager.id} value={candidateTeam.manager.id}>{candidateTeam.manager.full_name}</option>)}
                           </select>
                           <button type="button" onClick={() => void reassign(id)} disabled={saving || !targetId || !member.is_active} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                             <ArrowRightLeft className="h-3.5 w-3.5" /> Move

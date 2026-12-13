@@ -1489,7 +1489,27 @@ app.post('/admin/teams/assign', async (c) => {
       c,
       400,
       'INVALID_ASSIGNMENT',
-      'Only active Employees, Technicians, and IT Support staff can be assigned'
+      'Only active Technicians and IT Support staff can be assigned'
+    );
+  }
+
+  const { data: existingAssignments } = await userClient
+    .from('manager_staff_assignments')
+    .select('member:profiles!manager_staff_assignments_member_id_fkey(role, is_active)')
+    .eq('manager_id', body.managerId);
+
+  const activeAssignableMember = (existingAssignments ?? [])
+    .map((row) => (row as { member?: { role?: UserRole; is_active?: boolean } }).member)
+    .find((m) => m && m.is_active && m.role && isAssignableStaffRole(m.role));
+
+  const existingRole = activeAssignableMember?.role;
+  if (existingRole && existingRole !== member.role) {
+    const roleLabel = existingRole === 'it_support' ? 'IT Support' : 'Technician';
+    return jsonError(
+      c,
+      400,
+      'INVALID_ASSIGNMENT',
+      `This Manager only manages ${roleLabel} staff`
     );
   }
 
