@@ -112,7 +112,7 @@ export function AppShell({
           {ROLE_LABELS[user.role]} Portal
         </p>
         {user && (
-          <p className="mt-0.5 truncate text-xs text-slate-400">{user.email}</p>
+          <p className="mt-0.5 truncate text-xs text-slate-400">@{user.username}</p>
         )}
       </div>
 

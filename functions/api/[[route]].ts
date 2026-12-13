@@ -211,7 +211,7 @@ export function jsonError(
 export const PROFILE_SELECT =
   'id, username, full_name, email, role, is_active, password_changed_at, visible_password, created_at, updated_at';
 
-export const ASSIGNABLE_STAFF_ROLES = ['employee', 'technician', 'it_support'] as const;
+export const ASSIGNABLE_STAFF_ROLES = ['technician', 'it_support'] as const;
 type AssignableStaffRole = (typeof ASSIGNABLE_STAFF_ROLES)[number];
 
 export function isAssignableStaffRole(role: UserRole): role is AssignableStaffRole {
@@ -1064,7 +1064,6 @@ app.post('/admin/users', async (c) => {
   const { data: body, error: parseErr } = await parseJsonBody<{
     username?: unknown;
     fullName?: unknown;
-    email?: unknown;
     role?: unknown;
     password?: unknown;
   }>(c);
@@ -1092,10 +1091,7 @@ app.post('/admin/users', async (c) => {
     );
   }
 
-  if (!isValidEmail(body.email)) {
-    return jsonError(c, 400, 'VALIDATION_ERROR', 'A valid email address is required');
-  }
-  const email = body.email.trim().toLowerCase();
+  const email = `${username}@internal.local`;
 
   const hasCustomPassword = typeof body.password === 'string' && body.password.length > 0;
   const temporaryPassword = hasCustomPassword
@@ -1127,16 +1123,6 @@ app.post('/admin/users', async (c) => {
 
   if (existingUsername) {
     return jsonError(c, 409, 'USERNAME_EXISTS', 'An account with this username already exists');
-  }
-
-  const { data: existingEmail } = await userClient
-    .from('profiles')
-    .select('id')
-    .ilike('email', email)
-    .maybeSingle();
-
-  if (existingEmail) {
-    return jsonError(c, 409, 'EMAIL_EXISTS', 'An account with this email already exists');
   }
 
   const { data: authCreated, error: authErr } = await adminClient.auth.admin.createUser({

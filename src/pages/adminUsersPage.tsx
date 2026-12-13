@@ -62,10 +62,11 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
   const [createForm, setCreateForm] = useState({
     username: '',
     fullName: '',
-    email: '',
     role: 'employee' as UserRole,
     password: '',
   });
+  const [managedRole, setManagedRole] = useState<'it_support' | 'technician' | ''>('');
+  const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
   const [createSubmitting, setCreateSubmitting] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -80,6 +81,12 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
   });
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [editManagedRole, setEditManagedRole] = useState<'it_support' | 'technician' | ''>('');
+  const [editSelectedMemberIds, setEditSelectedMemberIds] = useState<string[]>([]);
+  const [editExistingAssignments, setEditExistingAssignments] = useState<
+    Array<{ assignmentId: string; memberId: string }>
+  >([]);
+  const [editTeamLoading, setEditTeamLoading] = useState(false);
 
   // Reset password modal state
   const [resetTarget, setResetTarget] = useState<UserProfile | null>(null);
@@ -109,6 +116,22 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
     void loadUsers();
   }, [loadUsers]);
 
+  const managedMemberOptions = useMemo(
+    () =>
+      managedRole
+        ? users.filter((u) => u.is_active && u.role === managedRole)
+        : [],
+    [users, managedRole]
+  );
+
+  const editManagedMemberOptions = useMemo(
+    () =>
+      editManagedRole
+        ? users.filter((u) => u.is_active && u.role === editManagedRole)
+        : [],
+    [users, editManagedRole]
+  );
+
   const filteredUsers = useMemo(() => {
     const ROLE_ORDER: Record<UserRole, number> = {
       admin: 0,
@@ -124,8 +147,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
         if (!q) return true;
         return (
           u.username.toLowerCase().includes(q) ||
-          u.full_name.toLowerCase().includes(q) ||
-          u.email.toLowerCase().includes(q)
+          u.full_name.toLowerCase().includes(q)
         );
       })
       .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
@@ -146,6 +168,16 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
   const handleCreateSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setCreateError(null);
+    if (createForm.role === 'manager') {
+      if (!managedRole) {
+        setCreateError('Please select who this Manager will manage.');
+        return;
+      }
+      if (selectedMemberIds.length === 0) {
+        setCreateError('Please select at least one staff member to assign.');
+        return;
+      }
+    }
     setCreateSubmitting(true);
     try {
       const res = await apiRequest<{ user: UserProfile; temporaryPassword: string }>(
@@ -156,12 +188,23 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
           body: {
             username: createForm.username.trim().toLowerCase(),
             fullName: createForm.fullName.trim(),
-            email: createForm.email.trim().toLowerCase(),
             role: createForm.role,
             ...(createForm.password ? { password: createForm.password } : {}),
           },
         }
       );
+
+      if (createForm.role === 'manager' && selectedMemberIds.length > 0) {
+        await Promise.all(
+          selectedMemberIds.map((memberId) =>
+            apiRequest('/api/admin/teams/assign', {
+              method: 'POST',
+              token: accessToken,
+              body: { managerId: res.user.id, memberId },
+            })
+          )
+        );
+      }
 
       setUsers((prev) => [res.user, ...prev]);
       invalidateAdminSummary();
@@ -169,10 +212,11 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
       setCreateForm({
         username: '',
         fullName: '',
-        email: '',
         role: 'employee',
         password: '',
       });
+      setManagedRole('');
+      setSelectedMemberIds([]);
       toast.success(`User @${res.user.username} created`);
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Failed to create user');
@@ -191,12 +235,56 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
       password: '',
     });
     setEditError(null);
+    setEditManagedRole('');
+    setEditSelectedMemberIds([]);
+    setEditExistingAssignments([]);
+
+    if (target.role === 'manager') {
+      setEditTeamLoading(true);
+      void apiRequest<{
+        teams: Array<{
+          manager: UserProfile;
+          members: Array<{ id: string; member: UserProfile }>;
+        }>;
+      }>('/api/admin/teams', { token: accessToken })
+        .then((data) => {
+          const team = data.teams.find((t) => t.manager.id === target.id);
+          if (team && team.members.length > 0) {
+            const assignments = team.members.map((m) => ({
+              assignmentId: m.id,
+              memberId: m.member.id,
+            }));
+            setEditExistingAssignments(assignments);
+            setEditSelectedMemberIds(assignments.map((a) => a.memberId));
+            const firstRole = team.members[0].member.role;
+            if (firstRole === 'it_support' || firstRole === 'technician') {
+              setEditManagedRole(firstRole);
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore load error; admin can still select staff
+        })
+        .finally(() => {
+          setEditTeamLoading(false);
+        });
+    }
   };
 
   const handleEditSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
     setEditError(null);
+    if (editForm.role === 'manager') {
+      if (!editManagedRole) {
+        setEditError('Please select who this Manager will manage.');
+        return;
+      }
+      if (editSelectedMemberIds.length === 0) {
+        setEditError('Please select at least one staff member to assign.');
+        return;
+      }
+    }
     setEditSubmitting(true);
     try {
       const res = await apiRequest<{ user: UserProfile }>(
@@ -213,6 +301,40 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
           },
         }
       );
+
+      if (editForm.role === 'manager') {
+        const toRemove = editExistingAssignments.filter(
+          (a) => !editSelectedMemberIds.includes(a.memberId)
+        );
+        const existingIds = new Set(editExistingAssignments.map((a) => a.memberId));
+        const toAdd = editSelectedMemberIds.filter((id) => !existingIds.has(id));
+
+        await Promise.all([
+          ...toRemove.map((a) =>
+            apiRequest(`/api/admin/teams/assign/${a.assignmentId}`, {
+              method: 'DELETE',
+              token: accessToken,
+            })
+          ),
+          ...toAdd.map((memberId) =>
+            apiRequest('/api/admin/teams/assign', {
+              method: 'POST',
+              token: accessToken,
+              body: { managerId: res.user.id, memberId },
+            })
+          ),
+        ]);
+      } else if (editingUser.role === 'manager' && editExistingAssignments.length > 0) {
+        await Promise.all(
+          editExistingAssignments.map((a) =>
+            apiRequest(`/api/admin/teams/assign/${a.assignmentId}`, {
+              method: 'DELETE',
+              token: accessToken,
+            })
+          )
+        );
+      }
+
       setUsers((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
       invalidateAdminSummary();
       setEditingUser(null);
@@ -379,7 +501,7 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search username, name, or email..."
+                placeholder="Search username or name..."
                 className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               />
             </div>
@@ -425,7 +547,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-4 py-3">User</th>
-                    <th className="px-4 py-3">Email</th>
                     <th className="px-4 py-3">Role</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Password</th>
@@ -444,7 +565,6 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                             @{u.username}
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-slate-600">{u.email}</td>
                         <td className="px-4 py-3">
                           <Badge tone={ROLE_BADGE_TONE[u.role]}>
                             {ROLE_LABELS[u.role]}
@@ -586,27 +706,17 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700">
-                  Work Email
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={createForm.email}
-                  onChange={(e) =>
-                    setCreateForm((f) => ({ ...f, email: e.target.value }))
-                  }
-                  placeholder="jane.smith@company.com"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-              <div>
                 <label className="block text-xs font-semibold text-slate-700">Role</label>
                 <select
                   value={createForm.role}
-                  onChange={(e) =>
-                    setCreateForm((f) => ({ ...f, role: e.target.value as UserRole }))
-                  }
+                  onChange={(e) => {
+                    const nextRole = e.target.value as UserRole;
+                    setCreateForm((f) => ({ ...f, role: nextRole }));
+                    if (nextRole !== 'manager') {
+                      setManagedRole('');
+                      setSelectedMemberIds([]);
+                    }
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
                 >
                   {ROLES.map((r) => (
@@ -616,6 +726,73 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                   ))}
                 </select>
               </div>
+              {createForm.role === 'manager' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Who will Manager manage?
+                    </label>
+                    <select
+                      required
+                      value={managedRole}
+                      onChange={(e) => {
+                        setManagedRole(
+                          e.target.value as 'it_support' | 'technician' | ''
+                        );
+                        setSelectedMemberIds([]);
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
+                    >
+                      <option value="">Select role...</option>
+                      <option value="it_support">IT Support</option>
+                      <option value="technician">Technician</option>
+                    </select>
+                  </div>
+                  {managedRole !== '' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Assign {ROLE_LABELS[managedRole]} Staff
+                      </label>
+                      <div className="mt-1 max-h-36 overflow-y-auto rounded-lg border border-slate-300 bg-white divide-y divide-slate-100">
+                        {managedMemberOptions.length === 0 ? (
+                          <div className="px-3 py-2 text-xs text-slate-500">
+                            No active {ROLE_LABELS[managedRole]} staff available
+                          </div>
+                        ) : (
+                          managedMemberOptions.map((member) => {
+                            const isSelected = selectedMemberIds.includes(member.id);
+                            return (
+                              <button
+                                key={member.id}
+                                type="button"
+                                onClick={() =>
+                                  setSelectedMemberIds((prev) =>
+                                    prev.includes(member.id)
+                                      ? prev.filter((id) => id !== member.id)
+                                      : [...prev, member.id]
+                                  )
+                                }
+                                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-slate-800 hover:bg-slate-50"
+                              >
+                                <span
+                                  className={`h-4 w-4 shrink-0 rounded border transition-colors ${
+                                    isSelected
+                                      ? 'border-blue-600 bg-blue-600'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                />
+                                <span>
+                                  {member.full_name} (@{member.username})
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-slate-700">
                   Password <span className="font-normal text-slate-400">(optional)</span>
@@ -707,9 +884,14 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                 <label className="block text-xs font-semibold text-slate-700">Role</label>
                 <select
                   value={editForm.role}
-                  onChange={(e) =>
-                    setEditForm((f) => ({ ...f, role: e.target.value as UserRole }))
-                  }
+                  onChange={(e) => {
+                    const nextRole = e.target.value as UserRole;
+                    setEditForm((f) => ({ ...f, role: nextRole }));
+                    if (nextRole !== 'manager') {
+                      setEditManagedRole('');
+                      setEditSelectedMemberIds([]);
+                    }
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
                 >
                   {ROLES.map((r) => (
@@ -719,6 +901,76 @@ export function AdminUsersPage({ accessToken, currentUserId }: AdminUsersPagePro
                   ))}
                 </select>
               </div>
+              {editForm.role === 'manager' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Who will Manager manage?
+                    </label>
+                    <select
+                      required
+                      disabled={editTeamLoading}
+                      value={editManagedRole}
+                      onChange={(e) => {
+                        setEditManagedRole(
+                          e.target.value as 'it_support' | 'technician' | ''
+                        );
+                        setEditSelectedMemberIds([]);
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none disabled:opacity-60"
+                    >
+                      <option value="">
+                        {editTeamLoading ? 'Loading current team...' : 'Select role...'}
+                      </option>
+                      <option value="it_support">IT Support</option>
+                      <option value="technician">Technician</option>
+                    </select>
+                  </div>
+                  {editManagedRole !== '' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Assign {ROLE_LABELS[editManagedRole]} Staff
+                      </label>
+                      <div className="mt-1 max-h-36 overflow-y-auto rounded-lg border border-slate-300 bg-white divide-y divide-slate-100">
+                        {editManagedMemberOptions.length === 0 ? (
+                          <div className="px-3 py-2 text-xs text-slate-500">
+                            No active {ROLE_LABELS[editManagedRole]} staff available
+                          </div>
+                        ) : (
+                          editManagedMemberOptions.map((member) => {
+                            const isSelected = editSelectedMemberIds.includes(member.id);
+                            return (
+                              <button
+                                key={member.id}
+                                type="button"
+                                onClick={() =>
+                                  setEditSelectedMemberIds((prev) =>
+                                    prev.includes(member.id)
+                                      ? prev.filter((id) => id !== member.id)
+                                      : [...prev, member.id]
+                                  )
+                                }
+                                className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-slate-800 hover:bg-slate-50"
+                              >
+                                <span
+                                  className={`h-4 w-4 shrink-0 rounded border transition-colors ${
+                                    isSelected
+                                      ? 'border-blue-600 bg-blue-600'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                />
+                                <span>
+                                  {member.full_name} (@{member.username})
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
               {editingUser.role !== 'admin' && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">

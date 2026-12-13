@@ -52,7 +52,7 @@ export function AdminReportsPage({ accessToken }: AdminReportsPageProps) {
       ]), 'Complaint operations');
     }
     const teamRows = report.teams.map(({ manager, staffCounts }) => ({
-      Manager: manager.full_name, Username: manager.username, Email: manager.email,
+      Manager: manager.full_name, Username: manager.username,
       Active: manager.is_active ? 'Yes' : 'No', Employees: staffCounts.employee,
       Technicians: staffCounts.technician, 'IT Support': staffCounts.it_support, Total: staffCounts.total,
     }));
@@ -60,7 +60,7 @@ export function AdminReportsPage({ accessToken }: AdminReportsPageProps) {
     const assignmentRows = report.assignmentSummaries.map(({ manager, member, created_at }) => ({
       Manager: manager.full_name, 'Manager username': manager.username,
       'Staff member': member.full_name, 'Staff username': member.username,
-      Email: member.email, Role: ROLE_LABELS[member.role],
+      Role: ROLE_LABELS[member.role],
       'Account status': member.is_active ? 'Active' : 'Inactive',
       'Assigned at': created_at,
     }));

@@ -82,7 +82,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
       team.manager.full_name.toLowerCase().includes(query) ||
       team.manager.username.toLowerCase().includes(query) ||
       team.assignments.some(({ member }) =>
-        `${member.full_name} ${member.username} ${member.email} ${member.role}`.toLowerCase().includes(query)
+        `${member.full_name} ${member.username} ${member.role}`.toLowerCase().includes(query)
       )
     );
   }, [data, search]);
@@ -224,7 +224,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
                 <h3 className="text-sm font-semibold text-slate-900">{team.manager.full_name}</h3>
                 <Badge tone={team.manager.is_active ? 'emerald' : 'rose'}>{team.manager.is_active ? 'Active' : 'Inactive'}</Badge>
               </div>
-              <p className="mt-1 text-xs text-slate-500">@{team.manager.username} · {team.manager.email}</p>
+              <p className="mt-1 text-xs text-slate-500">@{team.manager.username}</p>
             </div>
             <div className="flex flex-wrap gap-2 text-xs">
               <Badge tone="blue">{`${team.staffCounts.total} staff`}</Badge>
@@ -239,7 +239,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
             ) : (
               <div className="divide-y divide-slate-100">
                 {team.assignments
-                  .filter(({ member }) => !search.trim() || `${member.full_name} ${member.username} ${member.email} ${ROLE_LABELS[member.role]}`.toLowerCase().includes(search.trim().toLowerCase()))
+                  .filter(({ member }) => !search.trim() || `${member.full_name} ${member.username} ${ROLE_LABELS[member.role]}`.toLowerCase().includes(search.trim().toLowerCase()))
                   .map(({ id, member }) => {
                     const memberships = data.managers.reduce((count, candidateTeam) => count + candidateTeam.assignments.filter((assignment) => assignment.member_id === member.id).length, 0);
                     const targetManagers = data.managers.filter((candidateTeam) => candidateTeam.manager.is_active && candidateTeam.manager.id !== team.manager.id);
@@ -252,7 +252,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
                             <Badge tone="blue">{ROLE_LABELS[member.role]}</Badge>
                             <Badge tone={member.is_active ? 'emerald' : 'rose'}>{member.is_active ? 'Active' : 'Inactive'}</Badge>
                           </div>
-                          <p className="mt-1 truncate text-xs text-slate-500">@{member.username} · {member.email}</p>
+                          <p className="mt-1 truncate text-xs text-slate-500">@{member.username}</p>
                           {(member.role === 'technician' || member.role === 'it_support') && memberships > 1 && <p className="mt-1 text-[11px] text-indigo-700">Assigned to {memberships} Managers</p>}
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
