@@ -201,7 +201,7 @@ export function AppShell({
 
   return (
     <div className="flex min-h-screen bg-slate-50">
-      <aside className="hidden w-64 shrink-0 lg:block">{sidebarContent}</aside>
+      <aside className="hidden w-64 shrink-0 lg:sticky lg:top-0 lg:block lg:h-screen">{sidebarContent}</aside>
 
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">

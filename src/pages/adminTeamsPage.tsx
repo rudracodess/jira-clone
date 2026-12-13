@@ -61,17 +61,9 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
   const candidates = useMemo(() => {
     if (!data || !selectedTeam) return [];
     const alreadyOnSelectedTeam = new Set(selectedTeam.assignments.map((item) => item.member_id));
-    const employeeAssignedAnywhere = new Set(
-      data.managers.flatMap((team) =>
-        team.assignments
-          .filter((assignment) => assignment.member.role === 'employee')
-          .map((assignment) => assignment.member_id)
-      )
-    );
 
     return data.assignableStaff.filter((staff) => {
       if (alreadyOnSelectedTeam.has(staff.id)) return false;
-      if (staff.role === 'employee' && employeeAssignedAnywhere.has(staff.id)) return false;
       return STAFF_ROLES.includes(staff.role);
     });
   }, [data, selectedTeam]);
@@ -139,8 +131,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
     }
   };
 
-  const removeAssignment = async (assignmentId: string, memberName: string) => {
-    if (!window.confirm(`Remove ${memberName} from this Manager's team?`)) return;
+  const removeAssignment = async (assignmentId: string) => {
     setSaving(true);
     try {
       await apiRequest(`/api/admin/teams/assign/${assignmentId}`, {
@@ -272,7 +263,7 @@ export function AdminTeamsPage({ accessToken }: AdminTeamsPageProps) {
                           <button type="button" onClick={() => void reassign(id)} disabled={saving || !targetId || !member.is_active} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                             <ArrowRightLeft className="h-3.5 w-3.5" /> Move
                           </button>
-                          <button type="button" onClick={() => void removeAssignment(id, member.full_name)} disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50">
+                          <button type="button" onClick={() => void removeAssignment(id)} disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50">
                             <UserMinus className="h-3.5 w-3.5" /> Remove
                           </button>
                         </div>

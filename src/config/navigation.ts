@@ -10,9 +10,9 @@ export const ROLE_LABELS: Record<UserRole, string> = {
 
 export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
   admin: 'Full system access, user provisioning, team assignment, and ticket creation',
-  manager: 'Read-only monitoring of assigned technicians and IT support staff',
-  technician: 'Hardware complaint queue, claiming, resolution, and history',
-  it_support: 'Software complaint queue, claiming, resolution, and history',
+  manager: 'Assign and monitor technicians and IT support staff on tickets',
+  technician: 'Assigned hardware complaint resolution and history',
+  it_support: 'Assigned software complaint resolution and history',
   employee: 'Submit complaints, track status, comment, and reopen tickets',
 };
 
@@ -92,13 +92,7 @@ export const ROLE_NAVIGATION: Record<UserRole, NavItem[]> = {
       id: 'dashboard',
       label: 'Dashboard',
       iconName: 'layout-dashboard',
-      description: 'Hardware queue summary, active assignments, and recent updates.',
-    },
-    {
-      id: 'hardware-queue',
-      label: 'Hardware Queue',
-      iconName: 'wrench',
-      description: 'Unclaimed hardware complaints ready to claim.',
+      description: 'Active hardware assignments and recent updates.',
     },
     {
       id: 'my-tickets',
@@ -112,13 +106,7 @@ export const ROLE_NAVIGATION: Record<UserRole, NavItem[]> = {
       id: 'dashboard',
       label: 'Dashboard',
       iconName: 'layout-dashboard',
-      description: 'Software queue summary, active assignments, and recent updates.',
-    },
-    {
-      id: 'software-queue',
-      label: 'Software Queue',
-      iconName: 'monitor',
-      description: 'Unclaimed software complaints ready to claim.',
+      description: 'Active software assignments and recent updates.',
     },
     {
       id: 'my-tickets',

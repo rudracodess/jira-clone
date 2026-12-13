@@ -660,9 +660,27 @@ app.get('/tickets', requireAuth, async (c) => {
   let query = client.from('tickets').select('id,ticket_number,requester_id,category,subject,description,priority,status,assigned_to,created_at,updated_at,resolved_at,ai_issue_type,ai_problem_summary,ai_suggested_solution,ai_status,ai_overridden_by,ai_analyzed_at').order('updated_at', { ascending: false });
   const view = c.req.query('view');
   if (view === 'mine' && user.role === 'employee') query = query.eq('requester_id', user.id);
-  if (view === 'assigned' && (user.role === 'technician' || user.role === 'it_support')) query = query.eq('assigned_to', user.id);
-  if (view === 'queue' && user.role === 'technician') query = query.eq('category', 'hardware').is('assigned_to', null).in('status', ['open', 'in_progress']);
-  if (view === 'queue' && user.role === 'it_support') query = query.eq('category', 'software').is('assigned_to', null).in('status', ['open', 'in_progress']);
+  if (user.role === 'technician' || user.role === 'it_support') query = query.eq('assigned_to', user.id);
+  if (user.role === 'manager') {
+    const adminClient = createAdminClient(c.env);
+    const { data: assignments } = await adminClient
+      .from('manager_staff_assignments')
+      .select('member_id')
+      .eq('manager_id', user.id);
+    const memberIds = (assignments ?? []).map((row) => row.member_id);
+    let mgrQuery = adminClient
+      .from('tickets')
+      .select('id,ticket_number,requester_id,category,subject,description,priority,status,assigned_to,created_at,updated_at,resolved_at,ai_issue_type,ai_problem_summary,ai_suggested_solution,ai_status,ai_overridden_by,ai_analyzed_at')
+      .order('updated_at', { ascending: false });
+    if (memberIds.length > 0) {
+      mgrQuery = mgrQuery.or(`assigned_to.is.null,assigned_to.in.(${memberIds.join(',')})`);
+    } else {
+      mgrQuery = mgrQuery.is('assigned_to', null);
+    }
+    const { data, error } = await mgrQuery.limit(250);
+    if (error) return jsonError(c, 500, 'TICKET_QUERY_FAILED', 'Unable to load tickets');
+    return c.json({ tickets: data ?? [] });
+  }
   const { data, error } = await query.limit(250);
   if (error) return jsonError(c, 500, 'TICKET_QUERY_FAILED', 'Unable to load tickets');
   return c.json({ tickets: data ?? [] });
@@ -860,12 +878,72 @@ app.patch('/tickets/:id/status', requireAuth, async (c) => {
 });
 
 app.post('/tickets/:id/claim', requireAuth, requireRole('technician','it_support'), async (c) => {
-  if (!isValidUuid(c.req.param('id'))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
-  const user = c.get('user');
+  return jsonError(c, 403, 'FORBIDDEN', 'Ticket claiming is disabled. Please wait for a manager or admin to assign tickets.');
+});
+
+app.get('/manager/staff', requireAuth, requireRole('manager'), async (c) => {
   const client = createUserClient(c.env, c.get('accessToken'));
-  const category = user.role === 'technician' ? 'hardware' : 'software';
-  const { data, error } = await client.from('tickets').update({ assigned_to: user.id, status: 'in_progress' }).eq('id', c.req.param('id')).eq('category', category).is('assigned_to', null).in('status', ['open','in_progress']).select('*').maybeSingle();
-  if (error || !data) return jsonError(c, 409, 'CLAIM_FAILED', 'Ticket is no longer available in your queue');
+  const { data: assignments, error: assignmentsError } = await client
+    .from('manager_staff_assignments')
+    .select('member_id')
+    .eq('manager_id', c.get('user').id);
+  if (assignmentsError) return jsonError(c, 500, 'TEAM_QUERY_FAILED', 'Unable to load assigned staff');
+  const memberIds = (assignments ?? []).map((row) => row.member_id);
+  if (!memberIds.length) return c.json({ staff: [] });
+  const { data, error: staffError } = await client
+    .from('profiles')
+    .select('id,full_name,role,is_active')
+    .in('id', memberIds)
+    .eq('is_active', true);
+  if (staffError) return jsonError(c, 500, 'TEAM_QUERY_FAILED', 'Unable to load assigned support staff');
+  const staff = (data ?? []).filter((profile) => profile.role === 'technician' || profile.role === 'it_support');
+  return c.json({ staff });
+});
+
+app.patch('/manager/tickets/:id', requireAuth, requireRole('manager'), async (c) => {
+  const id = c.req.param('id');
+  if (!isValidUuid(id)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid ticket id');
+  const parsed = await parseJsonBody<{assignedTo?: unknown; status?: unknown; priority?: unknown}>(c);
+  const body = parsed.data;
+  if (parsed.error || !body) return jsonError(c, 400, 'INVALID_REQUEST', parsed.error ?? 'Invalid body');
+  if (body.status !== undefined && !['open','in_progress','resolved','closed'].includes(String(body.status))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid status');
+  if (body.priority !== undefined && !['low','medium','high','critical'].includes(String(body.priority))) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid priority');
+  if (body.assignedTo !== undefined && body.assignedTo !== null && !isValidUuid(body.assignedTo)) return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid assignee');
+
+  const managerId = c.get('user').id;
+  const userClient = createUserClient(c.env, c.get('accessToken'));
+  const serviceClient = createAdminClient(c.env);
+
+  const { data: ticket } = await serviceClient.from('tickets').select('id,category,status,assigned_to').eq('id', id).maybeSingle();
+  if (!ticket) return jsonError(c, 404, 'TICKET_NOT_FOUND', 'Ticket not found');
+
+  if (typeof body.assignedTo === 'string') {
+    const { data: assignment } = await userClient
+      .from('manager_staff_assignments')
+      .select('id')
+      .eq('manager_id', managerId)
+      .eq('member_id', body.assignedTo)
+      .maybeSingle();
+    if (!assignment) return jsonError(c, 403, 'FORBIDDEN', 'You can only assign tickets to your assigned team members');
+
+    const { data: assignee } = await serviceClient.from('profiles').select('id,role,is_active').eq('id', body.assignedTo).maybeSingle();
+    const requiredRole = ticket.category === 'hardware' ? 'technician' : 'it_support';
+    if (!assignee || assignee.role !== requiredRole || !assignee.is_active) {
+      return jsonError(c, 400, 'INVALID_ASSIGNEE', 'Select an active staff member for this complaint category');
+    }
+  }
+
+  const updates: Record<string, unknown> = {};
+  if (body.assignedTo !== undefined) updates.assigned_to = body.assignedTo;
+  if (body.status !== undefined) {
+    updates.status = body.status;
+    updates.resolved_at = body.status === 'resolved' || body.status === 'closed' ? new Date().toISOString() : null;
+  }
+  if (body.priority !== undefined) updates.priority = body.priority;
+  if (!Object.keys(updates).length) return jsonError(c, 400, 'VALIDATION_ERROR', 'Provide an assignment, status, or priority update');
+
+  const { data, error } = await serviceClient.from('tickets').update(updates).eq('id', id).select('*').single();
+  if (error || !data) return jsonError(c, 500, 'TICKET_UPDATE_FAILED', 'Unable to update complaint');
   return c.json({ ticket: data });
 });
 
@@ -1429,23 +1507,6 @@ app.post('/admin/teams/assign', async (c) => {
     );
   }
 
-  if (member.role === 'employee') {
-    const { data: existingEmployeeAssignment, error: existingEmployeeAssignmentError } =
-      await userClient
-        .from('manager_staff_assignments')
-        .select('id')
-        .eq('member_id', body.memberId)
-        .limit(1)
-        .maybeSingle();
-
-    if (existingEmployeeAssignmentError) {
-      return jsonError(c, 500, 'QUERY_FAILED', 'Failed to check Employee assignment');
-    }
-    if (existingEmployeeAssignment) {
-      return jsonError(c, 409, 'EMPLOYEE_ALREADY_ASSIGNED', 'Employees can belong to only one Manager');
-    }
-  }
-
   const { data, error } = await userClient
     .from('manager_staff_assignments')
     .insert({
@@ -1542,8 +1603,8 @@ app.delete('/admin/teams/assign/:id', async (c) => {
     return jsonError(c, 400, 'VALIDATION_ERROR', 'Invalid assignment id');
   }
 
-  const userClient = createUserClient(c.env, c.get('accessToken'));
-  const { data, error } = await userClient
+  const adminClient = createAdminClient(c.env);
+  const { data, error } = await adminClient
     .from('manager_staff_assignments')
     .delete()
     .eq('id', assignmentId)

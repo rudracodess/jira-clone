@@ -74,11 +74,16 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    if (user.role !== 'admin') return;
-    void apiRequest<{ users: Staff[] }>('/api/admin/users', { token })
-      .then(({ users }) => setStaffOptions(users.filter((item) => item.is_active
-        && (item.role === 'technician' || item.role === 'it_support'))))
-      .catch((e) => toast.error(e instanceof Error ? e.message : 'Could not load assignees'));
+    if (user.role === 'admin') {
+      void apiRequest<{ users: Staff[] }>('/api/admin/users', { token })
+        .then(({ users }) => setStaffOptions(users.filter((item) => item.is_active
+          && (item.role === 'technician' || item.role === 'it_support'))))
+        .catch((e) => toast.error(e instanceof Error ? e.message : 'Could not load assignees'));
+    } else if (user.role === 'manager') {
+      void apiRequest<{ staff: Staff[] }>('/api/manager/staff', { token })
+        .then(({ staff: team }) => setStaffOptions(team))
+        .catch((e) => toast.error(e instanceof Error ? e.message : 'Could not load assignees'));
+    }
   }, [token, user.role]);
 
   const loadActivity = async (id: string) => {
@@ -137,7 +142,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
   };
 
   const updateTicket = (id: string, body: unknown) =>
-    action(`/api/admin/tickets/${id}`, 'PATCH', body);
+    action(user.role === 'manager' ? `/api/manager/tickets/${id}` : `/api/admin/tickets/${id}`, 'PATCH', body);
   const selectedTicket = tickets.find((ticket) => ticket.id === selected);
   const canCommentSelected = user.role === 'admin'
     || (user.role === 'employee' && selectedTicket?.requester_id === user.id)
@@ -151,7 +156,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
           <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
           <p className="mt-1 text-sm text-slate-500">
             {user.role === 'manager'
-              ? 'Review tickets handled by your assigned support staff and read their activity.'
+              ? 'Assign and monitor tickets for your assigned support staff.'
               : 'Track requests, update progress, and keep the conversation with each complaint.'}
           </p>
         </div>
@@ -221,7 +226,7 @@ export function TicketWorkspacePage({ user, token, view }: Props) {
                       <Send className="h-4 w-4" />
                     </button>
                   </form>}
-                  {staff && selectedTicket?.assigned_to !== user.id && <p className="text-xs text-slate-500">Claim this ticket before commenting.</p>}
+                  {staff && selectedTicket?.assigned_to !== user.id && <p className="text-xs text-slate-500">Only assigned staff can comment on this ticket.</p>}
                 </>}
               </CardBody>
             </Card>
@@ -321,14 +326,13 @@ function TicketCard({ ticket, user, staff, busy, selected, staffOptions, onSelec
       </div>
     )}
     <div className="mt-3 flex flex-wrap gap-2">
-      {staff && !ticket.assigned_to && <button onClick={() => onAction(`/api/tickets/${ticket.id}/claim`, 'POST')} disabled={busy} className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white">Claim ticket</button>}
       {staff && ticket.assigned_to === user.id && !['resolved', 'closed'].includes(ticket.status) && <>
         <button onClick={() => updateStatus('in_progress')} disabled={busy} className="rounded-md border px-3 py-1.5 text-xs">In progress</button>
         <button onClick={() => updateStatus('resolved')} disabled={busy} className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">Resolve</button>
       </>}
       {staff && ticket.assigned_to === user.id && ticket.status === 'resolved' && <button onClick={() => updateStatus('closed')} disabled={busy} className="rounded-md border px-3 py-1.5 text-xs">Close ticket</button>}
       {user.role === 'employee' && ['resolved', 'closed'].includes(ticket.status) && <button onClick={() => updateStatus('open', 'Requester reopened this complaint')} disabled={busy} className="rounded-md border px-3 py-1.5 text-xs">Reopen</button>}
-      {user.role === 'admin' && <div className="flex flex-wrap gap-2">
+      {(user.role === 'admin' || user.role === 'manager') && <div className="flex flex-wrap gap-2">
         <select aria-label="Assign support staff" value={ticket.assigned_to ?? ''} onChange={(e) => onAdminUpdate({ assignedTo: e.target.value || null })} className="rounded-md border px-2 py-1.5 text-xs">
           <option value="">Unassigned</option>{relevantStaff.map((person) => <option key={person.id} value={person.id}>{person.full_name}</option>)}
         </select>
